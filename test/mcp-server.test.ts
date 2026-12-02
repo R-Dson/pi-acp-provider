@@ -120,7 +120,8 @@ async function rawRelay(server: PiMcpServer, writes: string[]) {
 	socket.on("error", () => {});
 	const replies: Record<string, any>[] = [];
 	createInterface({ input: socket }).on("line", (reply) => replies.push(JSON.parse(reply))).on("error", () => {});
-	const closed = once(socket, "close").then(() => true);
+	// WHY: not `once(socket, "close")`, which rejects on `error`; a write the server refused by closing (EPIPE on macOS) still closes the socket.
+	const closed = new Promise<boolean>((resolve) => socket.once("close", () => resolve(true)));
 	for (const data of writes) {
 		socket.write(data);
 		await new Promise((resolve) => setTimeout(resolve, 20));
