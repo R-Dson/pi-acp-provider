@@ -73,7 +73,12 @@ Both the ACP `configOptions` model selector and the older `models` /
 `session/set_model` API are supported. If the agent exposes a `thought_level`
 option, Pi's thinking level (`shift+tab`, `--thinking`) is applied to it; levels
 the agent doesn't offer are hidden. Discovery never triggers `authMethod`
-sign-in; that waits for the first prompt.
+sign-in; that waits for the first prompt. To read each model's levels it
+switches models on a session of its own, never on one a conversation uses,
+and it switches to at most 12 models per refresh; the others get the default
+model's levels. A saved model id the agent now offers with a provider prefix
+added or removed (`m`, `vendor/m`, `proxy/vendor/m`) still selects it, but a
+different prefix (`a/m` for `b/m`) does not.
 
 Each model's context window starts at 128K. Once the agent reports its real
 window (`size` in an ACP `usage_update`) during a turn, the next model list

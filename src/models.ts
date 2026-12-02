@@ -19,6 +19,14 @@ const DEFAULT_CONTEXT_WINDOW = 128_000;
 const PI_THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** Agent values that also mean "off". */
 const OFF_ALIASES = ["off", "none", "disabled"];
+/**
+ * The client conversation discovery probes models on.
+ * WHY: probing switches the session's model; on a session a Pi request uses (the "" slot of requests without
+ * a Pi session id), a prompt being prepared could be sent on whichever model was probed last.
+ */
+const DISCOVERY_CONVERSATION = "\u0000discovery";
+/** WHY: each probe is a model switch bounded only by `handshakeTimeoutMs`; an agent behind a proxy may offer dozens. */
+const MAX_PROBED_MODELS = 12;
 
 /**
  * Maps Pi thinking levels onto the agent's `thought_level` values by name
@@ -84,18 +92,33 @@ export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentCon
 }
 
 /**
- * The offered model `modelId` names: an exact match, else the only choice with the same final segment
- * after `/` (`m`, `vendor/m` and `proxy/vendor/m` all end in `m`). Undefined when none or several qualify.
+ * The offered model `modelId` names: an exact match, else the only choice that is `modelId` with whole
+ * leading `/` segments added or removed (`m`, `vendor/m` and `proxy/vendor/m`; never `a/m` for `b/m`).
+ * Undefined when none or several qualify.
  */
 export function resolveModelChoice(select: AcpSelect, modelId: string): string | undefined {
 	if (select.choices.some((choice) => choice.value === modelId)) return modelId;
 	// WHY: agents rename models by adding or dropping a provider prefix between releases, which would
-	// otherwise strand a persisted Pi model id. Only a unique final-segment match is taken: when several
-	// providers offer the same model name, guessing one could pick the wrong provider, so that fails.
-	const finalSegment = (id: string) => id.slice(id.lastIndexOf("/") + 1);
-	const wanted = finalSegment(modelId);
-	const matches = select.choices.filter((choice) => finalSegment(choice.value) === wanted);
+	// otherwise strand a persisted Pi model id. A match may only add or drop prefixes, never replace one,
+	// so it cannot change the upstream provider; when several qualify, guessing one could, so that fails.
+	const extends_ = (longer: string, shorter: string) => longer.endsWith(`/${shorter}`);
+	const matches = select.choices.filter((choice) => extends_(choice.value, modelId) || extends_(modelId, choice.value));
 	return matches.length === 1 ? matches[0]?.value : undefined;
+}
+
+/** Context windows by Pi model id; `seeded` holds those still only from the startup catalogue, not reported since. */
+class ReportedWindows extends Map<string, number> {
+	readonly seeded = new Set<string>();
+
+	override set(id: string, window: number): this {
+		this.seeded?.delete(id);
+		return super.set(id, window);
+	}
+
+	seed(id: string, window: number): void {
+		super.set(id, window);
+		this.seeded.add(id);
+	}
 }
 
 export function createModelCatalog(
@@ -107,10 +130,21 @@ export function createModelCatalog(
 	/** Each agent's models from discovery (or the persisted catalog); default model only until then. */
 	const discovered = new Map<string, Model<Api>[]>();
 	/** The context window each model's agent last reported in `usage_update.size`, by Pi model id. */
-	const reportedWindows = new Map<string, number>();
+	const reportedWindows = new ReportedWindows();
+	/**
+	 * Agents whose list is still the catalogue read at startup.
+	 * WHY: another Pi process may have written a newer catalogue since; Pi's own copy, handed to the first
+	 * refresh, replaces the startup one wholly, or publishing the startup copy back would undo it.
+	 */
+	const provisional = new Set<string>();
 
-	/** Adopts persisted models for agents not yet discovered in this process. */
-	function restore(storedModels: readonly Model<Api>[]): void {
+	/** Adopts persisted models for agents not yet discovered in this process (or only from the startup copy). */
+	function restore(storedModels: readonly Model<Api>[], startup = false): void {
+		if (!startup) {
+			// Windows a turn reported since startup are not in `seeded`, so they stay.
+			for (const id of reportedWindows.seeded) reportedWindows.delete(id);
+			reportedWindows.seeded.clear();
+		}
 		const restored = new Map<string, Model<Api>[]>();
 		for (const model of storedModels) {
 			const owner = parseModelId(model.id, agents)?.agent.id;
@@ -119,15 +153,26 @@ export function createModelCatalog(
 			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
 			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
 			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
-			if (window !== DEFAULT_CONTEXT_WINDOW && !reportedWindows.has(model.id)) reportedWindows.set(model.id, window);
-			if (discovered.has(owner)) continue;
+			if (window !== DEFAULT_CONTEXT_WINDOW && !reportedWindows.has(model.id)) {
+				if (startup) reportedWindows.seed(model.id, window);
+				else reportedWindows.set(model.id, window);
+			}
+			if (discovered.has(owner) && !(!startup && provisional.has(owner))) continue;
 			const list = restored.get(owner) ?? [];
 			list.push({ ...model, contextWindow: window });
 			restored.set(owner, list);
 		}
-		for (const [owner, list] of restored) discovered.set(owner, list);
+		for (const [owner, list] of restored) {
+			discovered.set(owner, list);
+			if (startup) provisional.add(owner);
+			else provisional.delete(owner);
+		}
+		if (startup) return;
+		// Agents the newer catalogue no longer lists fall back to their default model until discovered.
+		for (const owner of provisional) discovered.delete(owner);
+		provisional.clear();
 	}
-	if (options.storedModels) restore(options.storedModels);
+	if (options.storedModels) restore(options.storedModels, true);
 	// WARN: Pi reads `contextWindow` from the selected model and replaces that only on model selection or
 	// provider registration, so a reported size takes effect when the catalogue is next published, not mid-session.
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
@@ -178,10 +223,10 @@ export function createModelCatalog(
 		await acp.setSessionSetting(sessionId, "thoughtLevel", value, signal, instance);
 	}
 
-	/** Lists one agent's models from a (possibly new) session, without interactive sign-in. */
+	/** Lists one agent's models from its own discovery session, without interactive sign-in. */
 	async function discoverAgent(agent: AcpAgentConfig, signal: AbortSignal): Promise<void> {
 		const acp = getClient(agent);
-		const sessionId = await acp.ensureSession({ signal, authenticate: false });
+		const sessionId = await acp.ensureSession({ signal, authenticate: false, conversation: DISCOVERY_CONVERSATION });
 		const config = acp.sessionConfig(sessionId);
 		const choices = config?.model?.choices ?? [];
 		const initial = acp.initialModel(sessionId);
@@ -193,9 +238,14 @@ export function createModelCatalog(
 		if (startModel !== undefined) perModel.set(startModel, startThought);
 		let currentModel = startModel;
 		if (choices.length > 1) {
+			let probes = 0;
 			for (const choice of choices) {
 				// Covers the starting model, read before any switch, so the session is never switched to its current model.
 				if (perModel.has(choice.value)) continue;
+				if (probes++ === MAX_PROBED_MODELS) {
+					log?.(`${agent.id}: probed ${MAX_PROBED_MODELS} models during discovery; the rest take the default model's levels`);
+					break;
+				}
 				try {
 					await acp.setSessionSetting(sessionId, "model", choice.value, signal);
 				} catch (error) {
@@ -215,8 +265,10 @@ export function createModelCatalog(
 				}
 			}
 		}
-		const initialThought = initial !== undefined && perModel.has(initial) ? perModel.get(initial) : startThought;
+		// WHY: when the initial model could not be read, the session's other model says nothing about it.
+		const initialThought = initial === undefined || initial === startModel ? startThought : perModel.get(initial);
 		discovered.set(agent.id, agentModels(agent, config, perModel, initialThought));
+		provisional.delete(agent.id);
 	}
 
 	/** Restores the persisted catalog, then rediscovers every agent; failed agents keep their old list. */

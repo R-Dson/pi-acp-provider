@@ -57,10 +57,32 @@ function registeredModelIds(storeText: string | undefined): string[] {
 	return (providers[0] as { getModels: () => { id: string }[] }).getModels().map((model) => model.id);
 }
 
+/** A stored model as this provider persists it. */
+const stored = (id: string, extra: Record<string, unknown> = {}) => ({
+	id,
+	name: id,
+	api: "acp",
+	provider: "acp",
+	baseUrl: "stdio://fake",
+	reasoning: false,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128000,
+	maxTokens: 16384,
+	...extra,
+});
+
 test("the persisted acp catalogue is listed from registration", () =>
 	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
-		const store = { acp: { checkedAt: 0, models: [{ id: "fake" }, { id: "fake/fast" }, { id: "other/x" }, { name: "no id" }] } };
+		const store = { acp: { checkedAt: 0, models: [stored("fake"), stored("fake/fast"), stored("other/x"), { ...stored(""), id: undefined }] } };
 		assert.deepEqual(registeredModelIds(JSON.stringify(store)), ["fake", "fake/fast"]);
+	}));
+
+test("a stored model missing a field Pi reads is not registered", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		const { input: _input, ...noInput } = stored("fake/fast");
+		const models = [stored("fake"), noInput, stored("fake/smart", { cost: null }), stored("fake/other", { provider: "openai" }), { id: "fake/bare" }, stored("fake/kept")];
+		assert.deepEqual(registeredModelIds(JSON.stringify({ acp: { checkedAt: 0, models } })), ["fake", "fake/kept"]);
 	}));
 
 test("a missing or malformed models store leaves only the default models", () =>

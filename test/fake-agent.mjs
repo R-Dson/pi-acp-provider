@@ -170,10 +170,16 @@ async function gate(name, ms = 10_000) {
 const MODELS = process.env.FAKE_MODELS;
 /** FAKE_MODEL_THOUGHTS: each model's reasoning levels (null: none). */
 const MODEL_THOUGHTS = process.env.FAKE_MODEL_THOUGHTS ? JSON.parse(process.env.FAKE_MODEL_THOUGHTS) : undefined;
-const settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" };
-const thoughtLevels = () => (MODEL_THOUGHTS ? MODEL_THOUGHTS[settings.model] : ["none", "low", "medium", "high"]);
-const configOptions = () => {
-	const levels = thoughtLevels();
+/** Each session's model and reasoning level, as a real agent keeps them per session. */
+const sessionSettings = new Map();
+const settingsOf = (sessionId) => {
+	let settings = sessionSettings.get(sessionId);
+	if (!settings) sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" }));
+	return settings;
+};
+const thoughtLevels = (settings) => (MODEL_THOUGHTS ? MODEL_THOUGHTS[settings.model] : ["none", "low", "medium", "high"]);
+const configOptions = (settings) => {
+	const levels = thoughtLevels(settings);
 	return [
 		{
 			id: "model",
@@ -202,9 +208,9 @@ const configOptions = () => {
 			: []),
 	];
 };
-const sessionExtras = () =>
+const sessionExtras = (settings) =>
 	MODELS === "config"
-		? { configOptions: configOptions() }
+		? { configOptions: configOptions(settings) }
 		: MODELS === "legacy"
 			? { models: { currentModelId: settings.model, availableModels: [{ modelId: "fast", name: "Fast" }, { modelId: "smart", name: "Smart" }] } }
 			: {};
@@ -691,7 +697,7 @@ async function handlePrompt(message) {
 		{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } },
 		{
 			sessionUpdate: "agent_message_chunk",
-			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${MODELS ? ` [model=${settings.model} thought=${settings.thought}]` : ""}` },
+			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${MODELS ? ` [model=${settingsOf(sessionId).model} thought=${settingsOf(sessionId).thought}]` : ""}` },
 		},
 	];
 	if (text.includes("ONESHOT")) {
@@ -836,7 +842,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			else {
 				const sessionId = `sess-${++sessionCounter}`;
 				sessionParams.set(sessionId, message.params);
-				reply(message.id, { sessionId, ...sessionExtras() });
+				reply(message.id, { sessionId, ...sessionExtras(settingsOf(sessionId)) });
 				update(sessionId, {
 					sessionUpdate: "available_commands_update",
 					availableCommands: [
@@ -859,9 +865,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				break;
 			}
 			const apply = () => {
+				const settings = settingsOf(message.params.sessionId);
 				settings[configId === "model" ? "model" : "thought"] = value;
 				if (process.env.FAKE_SETTINGS_APPLIED_LOG) appendFileSync(process.env.FAKE_SETTINGS_APPLIED_LOG, `${configId}=${value}\n`);
-				reply(id, { configOptions: configOptions() });
+				reply(id, { configOptions: configOptions(settings) });
 			};
 			const delay = Number(process.env.FAKE_SETTING_DELAY ?? 0);
 			if (delay > 0) setTimeout(apply, delay);
@@ -871,7 +878,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		case "session/set_model":
 			if (MODELS !== "legacy") replyError(message.id, -32601, "Method not found");
 			else {
-				settings.model = message.params.modelId;
+				settingsOf(message.params.sessionId).model = message.params.modelId;
 				reply(message.id, {});
 			}
 			break;

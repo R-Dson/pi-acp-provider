@@ -694,7 +694,7 @@ test("a model id that lost or gained a provider prefix selects the one offered m
 		[["fast", "gemini-4-hydrogen"], "gemini/gemini-4-hydrogen"],
 		[["fast", "proxy/vendor/model"], "model"],
 		[["fast", "proxy/vendor/model"], "vendor/model"],
-		[["fast", "b/m"], "a/m"],
+		[["other/m", "proxy/vendor/m"], "vendor/m"],
 	] as const) {
 		const settings = settingsLogPath();
 		t.after(settings.cleanup);
@@ -717,11 +717,13 @@ test("an exact model id wins over a provider-prefixed one", async (t) => {
 	assert.deepEqual(settings.read(), ["model=m"]);
 });
 
-test("a model id whose final segment matches several offered models, or none, is refused", async (t) => {
+test("a model id that matches several offered models, or only one under another provider, is refused", async (t) => {
 	for (const [offered, requested] of [
 		[["a/m", "b/m"], "m"],
-		[["proxy/vendor/m", "other/m"], "vendor/m"],
+		[["x/vendor/m", "y/vendor/m"], "vendor/m"],
 		[["a/m", "b/m"], "c/m"],
+		[["fast", "b/m"], "a/m"],
+		[["fast", "proxy/b/m"], "a/m"],
 		[["fast", "xm"], "m"],
 	] as const) {
 		const settings = settingsLogPath();
@@ -829,11 +831,11 @@ test("discovery starting on a reasoning model gives the bare model that model's 
 	assert.deepEqual(settings.read(), ["model=fast", "model=hydrogen", "model=carbon"]);
 });
 
-test("rediscovery of a session moved to a reasoning model keeps the bare model's absent levels", async (t) => {
+test("discovery after a request moved the shared session to a reasoning model probes its own session", async (t) => {
 	const settings = settingsLogPath();
 	t.after(settings.cleanup);
 	const handle = makeProvider([perModelAgent(settings.path)]);
-	// A stream without a Pi session id moves the shared session from its initial model (fast) to hydrogen.
+	// A stream without a Pi session id moves the "" session from its initial model (fast) to hydrogen.
 	const moved = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/hydrogen" });
 	assert.ok(moved?.type === "done");
 	assert.match(messageText(moved.message), /\[model=hydrogen /);
@@ -845,8 +847,8 @@ test("rediscovery of a session moved to a reasoning model keeps the bare model's
 	assert.equal(byId.get("fake/fast")?.reasoning, false);
 	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
 	assert.equal(byId.get("fake/carbon")?.thinkingLevelMap?.xhigh, null);
-	// Discovery starts on hydrogen and ends back on the initial model.
-	assert.deepEqual(settings.read(), ["model=hydrogen", "model=fast", "model=carbon", "model=fast"]);
+	// Discovery starts its own session on the initial model and ends back on it.
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=hydrogen", "model=carbon", "model=fast"]);
 });
 
 test("a model that fails to switch during discovery falls back to the initial model's levels", async (t) => {
@@ -1816,4 +1818,105 @@ test("native tools: a tool call's repeated identities are kept once", () => {
 	});
 	turn.startPrompt({ payload: null, commit: () => {}, steers: [] });
 	assert.deepEqual(turn.activeToolIdentities("t"), ["Bash", "Shell"]);
+});
+
+test("a request without a Pi session id keeps its model while discovery runs", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	let release: () => void = () => {};
+	const gate = new Promise<void>((resolve) => (release = resolve));
+	let paused: () => void = () => {};
+	const reached = new Promise<void>((resolve) => (paused = resolve));
+	const request = collect(
+		handle.provider.streamSimple({ ...firstModel(handle), id: "fake/hydrogen" }, userContext("hi"), {
+			onPayload: async () => {
+				paused();
+				await gate;
+				return undefined;
+			},
+		}),
+	);
+	await reached;
+	await handle.provider.refreshModels?.(storeContext().context);
+	release();
+	const last = (await request).at(-1);
+	assert.ok(last?.type === "done", `the request ends with ${last?.type}`);
+	assert.match(messageText(last.message), /\[model=hydrogen /, "discovery switched another session");
+});
+
+test("the bare model gets no levels from another model when its own could not be read", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	// Switching back to fast fails, so the discovery session stays on carbon, and the next discovery starts there.
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_FAIL_MODEL: "fast" })]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	assert.equal(handle.provider.getModels()[0]?.reasoning, false);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const bare = handle.provider.getModels()[0];
+	assert.equal(bare?.id, "fake");
+	assert.equal(bare.reasoning, false, "carbon's levels are not the bare model's");
+	assert.equal(bare.thinkingLevelMap, undefined);
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast", "model=fast", "model=hydrogen", "model=fast"]);
+});
+
+test("discovery probes at most 12 models", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const ids = Array.from({ length: 20 }, (_, index) => `m${index}`);
+	const logs: string[] = [];
+	const handle = makeProvider(
+		[fakeAgent({ env: { FAKE_MODELS: "config", FAKE_DEFAULT_MODEL: "m0", FAKE_MODEL_THOUGHTS: JSON.stringify(Object.fromEntries(ids.map((id) => [id, ["low", "high"]]))), FAKE_SETTINGS_LOG: settings.path } })],
+		{ log: (message) => logs.push(message) },
+	);
+	await handle.provider.refreshModels?.(storeContext().context);
+	assert.equal(handle.provider.getModels().length, 21, "every offered model is still listed");
+	assert.deepEqual(settings.read(), [...ids.slice(1, 13).map((id) => `model=${id}`), "model=m0"]);
+	assert.ok(logs.some((message) => /probed 12 models during discovery/.test(message)), logs.join("\n"));
+});
+
+const storedModel = (id: string, contextWindow = 128_000): Model<Api> => ({
+	id,
+	name: id,
+	api: "acp",
+	provider: "acp",
+	baseUrl: "stdio://fake",
+	reasoning: false,
+	input: ["text", "image"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow,
+	maxTokens: 16_384,
+});
+
+test("Pi's newer stored catalogue replaces the one read at startup instead of being overwritten by it", async () => {
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], {
+		storedModels: [storedModel("fake", 50_000), storedModel("fake/old")],
+	});
+	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake", "fake/old"]);
+	const { context, persisted } = storeContext({ models: [storedModel("fake", 64_000), storedModel("fake/new")] });
+	await handle.provider.refreshModels?.({ ...(context as object), allowNetwork: false } as never);
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [["fake", 64_000], ["fake/new", 128_000]]);
+	assert.deepEqual(persisted()?.models.map((model) => (model as Model<Api>).id), ["fake", "fake/new"]);
+});
+test("Pi's stored catalogue resets startup windows and drops agents it no longer lists, keeping windows reported live", async () => {
+	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent", command: "/nonexistent/agent" })], {
+		storedModels: [storedModel("fake", 50_000), storedModel("fake/old", 60_000), storedModel("other", 70_000), storedModel("other/old")],
+	});
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [
+		["fake", 50_000],
+		["fake/old", 60_000],
+		["other", 70_000],
+		["other/old", 128_000],
+	]);
+	// The agent reports a 200000 window for the bare model during a turn.
+	assert.equal((await lastEvent(handle, "USAGE please"))?.type, "done");
+	const { context, persisted } = storeContext({ models: [storedModel("fake"), storedModel("fake/old")] });
+	await handle.provider.refreshModels?.({ ...(context as object), allowNetwork: false } as never);
+	const expected = [
+		["fake", 200_000],
+		["fake/old", 128_000],
+		["other", 128_000],
+	];
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), expected);
+	assert.deepEqual(persisted()?.models.map((model) => [(model as Model<Api>).id, (model as Model<Api>).contextWindow]), expected);
 });

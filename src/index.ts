@@ -48,7 +48,19 @@ export function loadStoredModels(path: string): Model<Api>[] | undefined {
 	}
 	const entry = isRecord(json) ? json[ACP_PROVIDER_ID] : undefined;
 	if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
-	return entry.models.filter((model): model is Model<Api> => isRecord(model) && typeof model.id === "string");
+	return entry.models.filter(isStoredModel);
+}
+
+/** WHY: Pi reads these fields of a registered model before any refresh can fix the list, so an entry missing one is skipped. */
+function isStoredModel(model: unknown): model is Model<Api> {
+	if (!isRecord(model)) return false;
+	const strings = ["id", "name", "api", "baseUrl"].every((key) => typeof model[key] === "string");
+	const numbers = ["contextWindow", "maxTokens"].every((key) => typeof model[key] === "number" && Number.isFinite(model[key]));
+	const cost = model.cost;
+	const costs = isRecord(cost) && ["input", "output", "cacheRead", "cacheWrite"].every((key) => typeof cost[key] === "number");
+	const input = Array.isArray(model.input) && model.input.every((kind) => kind === "text" || kind === "image");
+	const levels = model.thinkingLevelMap === undefined || isRecord(model.thinkingLevelMap);
+	return strings && numbers && costs && input && levels && model.provider === ACP_PROVIDER_ID && typeof model.reasoning === "boolean";
 }
 
 export default function acpExtension(pi: ExtensionAPI): void {
