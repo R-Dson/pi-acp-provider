@@ -5,7 +5,7 @@ import { emptyToolContent, isFinalStatus, type AcpAgentInfo, type AcpSessionUpda
 import { PI_MCP_SERVER, type AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage, type MessageWriter } from "./message-writer.ts";
 import type { McpCallResult } from "./mcp-server.ts";
-import { ACP_TOOL_NAME, compactInput, type AcpToolArgs, type AcpToolState, type AwaitTool } from "./native-tools.ts";
+import { ACP_TOOL_NAME, compactInput, redactTitle, type AcpToolArgs, type AcpToolState, type AwaitTool } from "./native-tools.ts";
 import { MAX_STEER_REJECTIONS, noteStreamed, type PendingSteers, type SyncState } from "./session-sync.ts";
 
 /**
@@ -113,7 +113,8 @@ export interface TurnLifecycleDeps {
 function createToolRenderer(append: (text: string) => void) {
 	const titles = new Map<string, string>();
 	return (update: Extract<AcpSessionUpdate, { type: "tool_call" | "tool_call_update" }>): void => {
-		if (update.title) titles.set(update.toolCallId, update.title);
+		// WHY: agents often title a shell call with its whole command line, credentials included.
+		if (update.title) titles.set(update.toolCallId, redactTitle(update.title));
 		const title = titles.get(update.toolCallId) ?? "tool";
 		if (update.type === "tool_call") append(`\n⚙️ Executing [${title}]...\n`);
 		if (!isFinalStatus(update.status)) return;
@@ -327,7 +328,7 @@ export class LiveTurn {
 			if (entry.waiters.size === 0) continue;
 			if (entry.piOwned) {
 				entry.state = { ...entry.state, status: "completed", content: { ...emptyToolContent(), text: [`Handed to Pi as ${name}.`] } };
-			}
+			} else entry.state.handedOff = true;
 			notifyWaiters(entry, true);
 		}
 		const id = `pi_${randomUUID()}`;
@@ -402,7 +403,7 @@ export class LiveTurn {
 							...entry.args,
 							...(entry.args.locations ? { locations: entry.args.locations.map((location) => ({ ...location })) } : {}),
 						}
-					: { agent: this.agent.id, title: entry.title ?? "tool" };
+					: { agent: this.agent.id, title: redactTitle(entry.title ?? "tool") };
 				endAt({
 					type: "toolCall",
 					id,
@@ -445,7 +446,7 @@ export class LiveTurn {
 		}
 		if (this.#outcome || isFinalStatus(entry.state.status)) return Promise.resolve(entry.state);
 		// A Pi tool call already waits behind this row; end the row so Pi gets to it.
-		if (this.#buffer.some((event) => event.type === "pi_tool_call")) return Promise.resolve(entry.state);
+		if (this.#buffer.some((event) => event.type === "pi_tool_call")) return Promise.resolve({ ...entry.state, handedOff: true });
 		return new Promise((resolve, reject) => {
 			const waiter: ToolWaiter = {
 				resolve: (state) => {
@@ -502,11 +503,14 @@ export class LiveTurn {
 			if (event.content) entry.state.content = event.content;
 			if (event.rawOutput !== undefined) entry.state.rawOutput = event.rawOutput;
 			if (event.rawInput !== undefined) entry.rawInput = event.rawInput;
-			entry.identities.push(...event.toolIdentities);
+			for (const identity of event.toolIdentities) {
+				const text = JSON.stringify(identity);
+				if (!entry.identities.some((known) => JSON.stringify(known) === text)) entry.identities.push(identity);
+			}
 			if (!entry.mirrored && piToolRef(event.toolName, entry.title)) entry.piOwned = true;
 			if (!entry.mirrored) {
-				const args: AcpToolArgs = entry.args ?? { agent: this.agent.id, title: entry.title ?? "tool" };
-				if (event.title) args.title = event.title;
+				const args: AcpToolArgs = entry.args ?? { agent: this.agent.id, title: redactTitle(entry.title ?? "tool") };
+				if (event.title) args.title = redactTitle(event.title);
 				if (event.kind) args.kind = event.kind;
 				if (event.locations?.length) args.locations = event.locations;
 				const input = compactInput(event.rawInput);

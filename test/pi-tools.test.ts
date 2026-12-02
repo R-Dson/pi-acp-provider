@@ -468,6 +468,34 @@ test("a pending call whose waiting row Pi's handoff of another call ended is sti
 	assert.fail("the turn did not end");
 });
 
+test("an agent's report of a Pi tool call titled with its bare name and the call's arguments is taken for that call", async () => {
+	const handle = makeProvider([agent({ env: { FAKE_MCP_TITLE: "echo" } })], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const rows: ReturnType<typeof toToolResult>[] = [];
+	for (let index = 0; index < 5; index++) {
+		const message = await step(handle, messages);
+		messages.push(message);
+		if (message.stopReason !== "toolUse") {
+			assert.match(textOf(message), /RESULT<<<echoed hi>>>/);
+			assert.equal(rows.length, 1, "the report was shown once");
+			assert.match(rows[0]?.content[0]?.text ?? "", /Handed to Pi as echo/);
+			assert.equal(rows[0]?.details.handedOff, undefined, "the report is not left as a call still running");
+			return;
+		}
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			if (block.name === "acp_tool") {
+				const row = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
+				rows.push(row);
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: row.content, isError: false, timestamp: ++clock } as Message);
+			} else {
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: [{ type: "text", text: "echoed hi" }], isError: false, timestamp: ++clock } as Message);
+			}
+		}
+	}
+	assert.fail("the turn did not end");
+});
+
 test("an unrelated native row with {} input is not taken for a Pi tool call with {} arguments", async () => {
 	const handle = makeProvider([agent()], { nativeTools: () => true });
 	const messages: Message[] = [user("MCPCALL:echo:{} OVERLAP")];
@@ -484,6 +512,36 @@ test("an unrelated native row with {} input is not taken for a Pi tool call with
 		const results = await answerTools(handle, message);
 		for (const result of results) if (result.role === "toolResult" && result.toolName === "acp_tool") rows.push(JSON.stringify(result.content));
 		messages.push(...results);
+	}
+	assert.fail("the turn did not end");
+});
+
+test("a native row ended early so Pi can run its tool call says the agent was still running it", async () => {
+	const handle = makeProvider([agent()], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"} OVERLAP')];
+	const rows: ReturnType<typeof toToolResult>[] = [];
+	for (let index = 0; index < 5; index++) {
+		const message = await step(handle, messages);
+		messages.push(message);
+		if (message.stopReason !== "toolUse") {
+			assert.match(textOf(message), /RESULT<<<echoed hi>>>/);
+			assert.equal(rows.length, 1);
+			assert.equal(rows[0]?.details.status, "pending");
+			assert.equal(rows[0]?.details.handedOff, true);
+			assert.match(rows[0]?.content[0]?.text ?? "", /still running this tool call when Pi took over/);
+			assert.equal(rows[0]?.isError, undefined);
+			return;
+		}
+		for (const block of message.content) {
+			if (block.type !== "toolCall") continue;
+			if (block.name === "acp_tool") {
+				const row = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
+				rows.push(row);
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: row.content, isError: false, timestamp: ++clock } as Message);
+			} else {
+				messages.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content: [{ type: "text", text: "echoed hi" }], isError: false, timestamp: ++clock } as Message);
+			}
+		}
 	}
 	assert.fail("the turn did not end");
 });

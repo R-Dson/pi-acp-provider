@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { fileURLToPath } from "node:url";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isContextOverflow } from "@earendil-works/pi-ai";
 import type {
@@ -14,7 +17,12 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { compactInput, createAcpToolDefinition, redactSecrets, redactTitle, toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
+import { createTurnLifecycle } from "../src/live-turn.ts";
+import { PendingSteers } from "../src/session-sync.ts";
+import type { AcpClient } from "../src/acp-client.ts";
+import { until } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -1185,4 +1193,315 @@ test("an onPayload hook that names another session fails the request without sen
 	const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
 	assert.ok(after?.type === "done");
 	assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+});
+
+test("native tools: credentials in an agent tool's input are not saved in the tool call's arguments", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "SECRETINPUT go");
+	const first = finals[0];
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const saved = JSON.stringify(first.message);
+	for (const secret of ["sk-live-123", "cookie-321", "theme=dark", "tok-456", "nonce-654", "resp-987", "alpha", "pw-135", "key-789"]) {
+		assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+	}
+	assert.deepEqual((results[0]?.args as { input: unknown }).input, {
+		command: "curl -H 'Authorization: [redacted]' -H 'Cookie: [redacted]' 'https://api.test/v1?token=[redacted]'",
+		retry: 'curl -H "Authorization: [redacted]" https://api.test/v1',
+		login: 'mysql --password="[redacted]" -h db',
+		env: { API_KEY: "[redacted]", HOME: "/home/me" },
+	});
+	assert.equal((results[0]?.args as { title: unknown }).title, "curl -H 'Authorization: [redacted]' https://api.test/v1");
+});
+
+test("inline tools: a credential in an agent tool's title is not written into the reply", async () => {
+	const handle = makeProvider();
+	const last = await lastEvent(handle, "SECRETINPUT go");
+	assert.ok(last?.type === "done");
+	const text = messageText(last.message);
+	assert.match(text, /Executing \[curl -H 'Authorization: \[redacted\]' https:\/\/api\.test\/v1\]/);
+	assert.doesNotMatch(JSON.stringify(last.message), /sk-live-123/);
+});
+
+test("native tools: a quoted credential is redacted whole, spaces and escaped quotes included", () => {
+	assert.equal(redactSecrets(`login --password="alpha beta" next`), `login --password="[redacted]" next`);
+	assert.equal(redactSecrets(`PASSWORD='a \\' b' x`), `PASSWORD='[redacted]' x`);
+	assert.equal(redactSecrets(`{"api_key": "k 1", "user": "me"}`), `{"api_key": "[redacted]", "user": "me"}`);
+	assert.equal(redactSecrets(`secret="never closed`), `secret="[redacted]"`);
+	assert.equal(redactSecrets(`curl -d authorization="Bearer abc def" x`), `curl -d authorization="[redacted]" x`);
+	assert.equal(redactSecrets(`proxy-authorization='Basic a \\' b' tail`), `proxy-authorization='[redacted]' tail`);
+	assert.equal(redactSecrets(`?authorization=tok&a=1`), `?authorization=[redacted]&a=1`);
+});
+
+for (const [shape, redacted, secrets] of [
+	["pem", 'cat > .env <<EOF\nPRIVATE_KEY="[redacted]"\nEOF', ["BEGIN KEY", "MIIEpemline1", "pemline2end", "END KEY"]],
+	["cookie", 'PRIVATE_KEY="[redacted]"', ["fixture-first", "fixture-cookie-body", "fixture-demo"]],
+	["header", 'curl -H "Authorization: [redacted]" https://api.test', ["fixture-auth-1", "fixture-auth-2"]],
+	["typo", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["closed", 'password="[redacted]"\nnext', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["mixed", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "inside", "fixture-mixed-body"]],
+	["scheme", "deploy --password=[redacted] --host h", ["Bearer", "fixture-scheme-token"]],
+	["adjacent", 'deploy --password=[redacted] --token="[redacted]" --host h', ["Basic", "fixture-adjacent"]],
+	["spaced", 'password=[redacted] api_key= "[redacted]"', ["Basic", "fixture-spaced"]],
+	["hyphen", "password=[redacted]", ["Bearer", "fixture-hyphen-token"]],
+	["shell", "sh -c 'deploy --password=[redacted]'", ["Bearer", "fixture-shell-token"]],
+	["padded", "deploy --password=[redacted] --host h", ["Bearer", "fixture-paddedtoken"]],
+	["standalone", 'curl -H "X: y" -d Bearer api_key="[redacted]"', ["fixture-standalone"]],
+	["emptycookie", "password=\nCookie: [redacted]", ["fixture-first", "fixture-second"]],
+	["emptybasic", "password=\nAuthorization: [redacted]", ["Basic", "fixture-basic-secret"]],
+] as const) {
+	test(`native tools: a multi-line or overlapping credential (${shape}) is redacted whole in the saved input and title`, async () => {
+		const handle = makeProvider(undefined, { nativeTools: () => true });
+		const { finals, results } = await nativeTurn(handle, `SECRETPEM:${shape} go`);
+		const first = finals[0];
+		assert.ok(first?.type === "done" && first.reason === "toolUse");
+		const saved = JSON.stringify(first.message);
+		for (const secret of secrets) assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+		assert.deepEqual((results[0]?.args as { input: unknown }).input, { command: redacted });
+		assert.equal((results[0]?.args as { title: unknown }).title, redacted);
+	});
+}
+
+test("native tools: a quote that never closes is redacted to the end of the text", () => {
+	assert.equal(redactSecrets(`secret="never closed\nnext line`), `secret="[redacted]"`);
+	assert.equal(redactSecrets(`Cookie: a=1; b="x\ny-body"\nHost: h`), `Cookie: [redacted]\nHost: h`);
+	assert.equal(redactSecrets(`password='typo\nPRIVATE_KEY="first'inside\nbody"`), `password='[redacted]'`);
+	assert.equal(redactSecrets(`password="a KEY='b' c" next`), `password="[redacted]" next`);
+	assert.equal(redactSecrets(`token: basic abc== next`), `token: [redacted] next`);
+	assert.equal(redactSecrets(`--password=Basic --token=t2 --host h`), `--password=[redacted] --token=[redacted] --host h`);
+	assert.equal(redactSecrets(`password=Basic api_key='k y'`), `password=[redacted] api_key='[redacted]'`);
+	assert.equal(redactSecrets(`password=Basic api_key = "a\nb"`), `password=[redacted] api_key = "[redacted]"`);
+	assert.equal(redactSecrets(`password=Basic bearer abc`), `password=[redacted] bearer [redacted]`);
+	assert.equal(redactSecrets(`password=Bearer --opt x`), `password=[redacted] x`);
+	assert.equal(redactSecrets(`password=Bearer abc&token=t`), `password=[redacted]&token=[redacted]`);
+	assert.equal(redactSecrets(`password=Bearer xtoken== next`), `password=[redacted] next`);
+	assert.equal(redactSecrets(`Authorization: Bearer abctoken=`), `Authorization: [redacted]`);
+	assert.equal(redactSecrets(`Bearer fixturetoken= x`), `Bearer [redacted] x`);
+	assert.equal(redactSecrets(`Bearer api_key= "a\nb" tail`), `Bearer api_key= "[redacted]" tail`);
+	assert.equal(redactSecrets(`Bearer --token=t2 x`), `Bearer --token=[redacted] x`);
+	assert.equal(redactSecrets(`Bearer xtoken=abc`), `Bearer [redacted]token=[redacted]`);
+});
+
+test("native tools: redaction stays linear when quoted values span, chain or never close", () => {
+	// WHY: a quoted value is searched for across lines and through the credentials it runs into, so no start may rescan the rest.
+	for (const text of [
+		'password="x\n'.repeat(6_000),
+		"secret='\\\n".repeat(6_000),
+		'token="'.repeat(10_000),
+		'PRIVATE_KEY="'.repeat(6_000),
+		`password="a\n${"api_key='b\n".repeat(6_000)}`,
+		`Cookie: "${'token="'.repeat(8_000)}`,
+		`password="${"KEY='".repeat(10_000)}`,
+		`password="${`KEY='a"b' `.repeat(6_000)}`,
+		"password=Bearer ".repeat(5_000),
+		`password=Basic ${"a-".repeat(30_000)}"`,
+		`password=Bearer ${"api_keyx".repeat(8_000)}`,
+		`password=Bearer ${"//a".repeat(20_000)}`,
+		`password=Bearer ${"tokentoken".repeat(6_000)}${" ".repeat(10_000)}x`,
+		`Bearer ${"token=".repeat(10_000)}`,
+		"Bearer api_key= ".repeat(5_000),
+		'"Cookie:'.repeat(8_000),
+		"Cookie: x\n".repeat(7_000),
+		"Cookie: a'b\n".repeat(20_000),
+		`Cookie: x\n${"a'".repeat(60_000)}`,
+		`Cookie: ${"é'\"".repeat(30_000)}`,
+		`Cookie: a'${" 'b".repeat(40_000)}`,
+		`${"Cookie: a'\n".repeat(20_000)}b'`,
+	]) {
+		const started = performance.now();
+		redactSecrets(text);
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 1000, `redacting ${text.length} characters took ${Math.round(elapsed)} ms`);
+	}
+});
+
+test("native tools: redaction takes linear time on a bearer token that starts with a run of hyphens", () => {
+	// WHY: checking "only hyphens so far" by rescanning the token's prefix at each key inside it took seconds here.
+	const text = `Bearer ${"-".repeat(86_000)}${"token==".repeat(14_000)}`;
+	const started = performance.now();
+	redactSecrets(text);
+	const elapsed = performance.now() - started;
+	assert.ok(elapsed < 500, `redacting ${text.length} characters took ${Math.round(elapsed)} ms`);
+});
+
+test("native tools: a padded bearer token and the spaced word after it are both redacted", () => {
+	// WHY: `token= --verbose` may be a padded token and a flag or a key and its value, and a short lowercase
+	// value has the shape of a flag, so neither part is left visible.
+	assert.equal(redactSecrets("Bearer token= --verbose"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --abcdef"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer --token= --abcdef x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("password=Bearer token= --abcdef"), "password=[redacted]");
+	assert.equal(redactSecrets("curl -H 'Authorization: x' -d Bearer api_key= --json"), "curl -H 'Authorization: [redacted]' -d Bearer [redacted]");
+});
+
+test("native tools: a spaced word after a key that starts a bearer token is still redacted as its value", () => {
+	assert.equal(redactSecrets("Bearer token= secret"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer api_key= abc def"), "Bearer [redacted] def");
+	assert.equal(redactSecrets("Bearer token= -SYNTHETIC"), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --SYNTHETIC x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("Bearer token= --dry-run x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets("Bearer token= --abcdef=="), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= --abcdef== x"), "Bearer [redacted] x");
+	assert.equal(redactSecrets(`Bearer token= --${"a".repeat(40)}`), "Bearer [redacted]");
+	assert.equal(redactSecrets("Bearer token= Bearer SYNTHETIC x"), "Bearer token= [redacted] x");
+});
+
+test("native tools: a credential that starts after a bearer token's key is redacted on its own", () => {
+	assert.equal(redactSecrets("Bearer token=\nCookie: SYNTHETIC"), "Bearer token=\nCookie: [redacted]");
+	assert.equal(redactSecrets('Bearer token=\npassword="SYNTHETIC"'), 'Bearer token=\npassword="[redacted]"');
+	assert.equal(redactSecrets("Bearer token= api_key=SYNTHETIC x"), "Bearer token= [redacted] x");
+	assert.equal(redactSecrets("Bearer token=\nSYNTHETIC x"), "Bearer [redacted] x");
+});
+
+test("native tools: a literal apostrophe in an unquoted header value does not erase later lines", () => {
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets("Cookie: name=Ő'Reilly\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly; x=Ő'Brien\nnext step"), "Cookie: [redacted]\nnext step");
+	assert.equal(redactSecrets('Authorization: Basic ab"c\nHost: h'), "Authorization: [redacted]\nHost: h");
+});
+
+test("native tools: a later, unrelated quote does not close a header's literal apostrophe", () => {
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext step\necho 'hi'"), "Cookie: [redacted]\nnext step\necho 'hi'");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nit's fine"), "Cookie: [redacted]\nit's fine");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\n'quoted'"), "Cookie: [redacted]\nnext\n'quoted'");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\nx = 'a'"), "Cookie: [redacted]\nnext\nx = 'a'");
+});
+
+test("native tools: a title cut before a header value's closing quote is redacted to the cut", () => {
+	const title = redactTitle(`Cookie: a"x\n${"SYNTHETICSECRET".repeat(400)}"\nnext`);
+	assert.equal(title, "Cookie: [redacted]");
+	assert.equal(redactTitle("Cookie: name=O'Reilly\nnext step"), "Cookie: [redacted]\nnext step", "an uncut title keeps its apostrophe literal");
+});
+
+test("native tools: a quote that opens a header value mid-word still takes its continuation lines", () => {
+	assert.equal(redactSecrets('Cookie: a"x\ny"\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('X-Api-Key: k"a\nb"'), "X-Api-Key: [redacted]");
+	assert.equal(redactSecrets("Cookie: é'x\ny'\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: a"x\ny "'), "Cookie: [redacted]");
+	assert.equal(redactSecrets('Cookie: a"x\nSYNTHETIC y "\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC '\nnext"), "Cookie: [redacted]\nnext");
+	// WHY: a closing quote after a word and before a space reads like a possessive (`students' work`) but is kept
+	// as a close: taking it for an apostrophe would leave a real value of this shape visible.
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC more' tail\nnext"), "Cookie: [redacted]\nnext");
+});
+
+test("native tools: a header value's closing quote before a letter closes it when no quote pairs with it on its line", () => {
+	assert.equal(redactSecrets('Cookie: k"a\nSYNTHETIC "c\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC 'more\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: k"a\nSYNTHETIC "c\\\nnext "x'), 'Cookie: [redacted]\nnext "x', "an escaped line break ends the line");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC 'c\\\r\nnext 'x"), "Cookie: [redacted]\r\nnext 'x", "an escaped carriage return ends the line");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\necho 'hi' x"), "Cookie: [redacted]\nnext\necho 'hi' x", "a paired quote still opens");
+});
+
+test("native tools: a title cut between a URL password and its @ does not keep the password", () => {
+	const prefix = "x".repeat(3_980);
+	const title = redactTitle(`${prefix}https://user:SYNTHETICPASSWORD@host/path`);
+	assert.ok(!title.includes("SYNTHET"), title.slice(-40));
+	assert.equal(title, `${prefix}https://user:[redacted]…`);
+	assert.equal(redactTitle(`${"x".repeat(3_990)}https://host/a`), `${"x".repeat(3_990)}https://ho…`, "a URL without a password keeps its cut host");
+});
+
+test("native tools: a title cut inside a surrogate pair keeps whole characters", () => {
+	const title = redactTitle(`${"a".repeat(3_999)}😀tail`);
+	assert.equal(title, `${"a".repeat(3_999)}…`);
+	assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(title), "no lone high surrogate");
+});
+
+test("native tools: a header value's closing quote after a space and before a separator still closes it", () => {
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ';\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ', y\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets('Cookie: a"x\nSYNTHETIC ")\nnext'), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: a'x\nSYNTHETIC ']}&\nnext"), "Cookie: [redacted]\nnext");
+	assert.equal(redactSecrets("Cookie: name=O'Reilly\nnext\necho '-n' '$HOME'"), "Cookie: [redacted]\nnext\necho '-n' '$HOME'");
+});
+
+test("native tools: a long tool title is cut before it is redacted and saved", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "LONGTITLE go");
+	assert.ok(finals[0]?.type === "done");
+	const title = (results[0]?.args as { title: string }).title;
+	assert.equal(title, `echo ${"a".repeat(3_995)}…`);
+});
+
+test("inline tools: a long tool title is cut before it is written into the reply", async () => {
+	const last = await lastEvent(makeProvider(), "LONGTITLE go");
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), new RegExp(`Executing \\[echo a{3995}…\\]`));
+});
+
+test("native tools: redaction takes linear time on long runs of word characters", () => {
+	// WHY: the bound is generous so a slow machine does not flake; the quadratic pattern took seconds on 60,000.
+	for (const run of ["a".repeat(60_000), "0f".repeat(30_000), "a-_b".repeat(15_000)]) {
+		const started = performance.now();
+		redactSecrets(run);
+		compactInput({ content: run });
+		compactInput({ content: run.slice(0, 3_900) });
+		const elapsed = performance.now() - started;
+		assert.ok(elapsed < 1000, `redacting and compacting ${run.length} characters took ${Math.round(elapsed)} ms`);
+	}
+});
+
+test("native tools: an input too large to keep is dropped before any redaction runs", () => {
+	const exec = RegExp.prototype.exec;
+	let redactions = 0;
+	RegExp.prototype.exec = function (this: RegExp, ...args: unknown[]) {
+		redactions++;
+		return Reflect.apply(exec, this, args) as RegExpExecArray | null;
+	};
+	try {
+		assert.equal(compactInput({ command: `curl -H 'Authorization: Bearer sk-1' ${"x".repeat(5_000)}` }), undefined);
+		assert.equal(redactions, 0, "the oversized input was redacted");
+		assert.deepEqual(compactInput({ command: "curl -H 'Authorization: Bearer sk-1'" }), { command: "curl -H 'Authorization: [redacted]'" });
+		assert.ok(redactions > 0);
+	} finally {
+		RegExp.prototype.exec = exec;
+	}
+});
+
+test("native tools: a credential header's whole value is redacted, on its own line or quoted in a command", () => {
+	assert.equal(
+		redactSecrets("GET / HTTP/1.1\nCookie: a=1; b=2\nProxy-Authorization: Basic abc def\nX-Api-Key: k 1\nHost: example.test"),
+		"GET / HTTP/1.1\nCookie: [redacted]\nProxy-Authorization: [redacted]\nX-Api-Key: [redacted]\nHost: example.test",
+	);
+	assert.equal(redactSecrets(`curl -b x -H "Set-Cookie: id=9; Path=/" -o out`), `curl -b x -H "Set-Cookie: [redacted]" -o out`);
+});
+
+test("native tools: a tool call's repeated identities are kept once", () => {
+	const updates = [
+		...["tool_call", "tool_call_update", "tool_call_update", "tool_call_update"].map((sessionUpdate) =>
+			parseSessionUpdate({ update: { sessionUpdate, toolCallId: "t", name: "Bash", _meta: { claudeCode: { toolName: "Bash" } }, status: "in_progress" } }),
+		),
+		parseSessionUpdate({ update: { sessionUpdate: "tool_call_update", toolCallId: "t", name: "Shell" } }),
+	];
+	// WHY: the turn records what its prompt reports; a client that reports these updates and never settles drives it.
+	const acp = {
+		prompt: ({ onUpdate }: { onUpdate: (update: unknown) => void }) => {
+			for (const update of updates) {
+				assert.ok(update);
+				onUpdate(update);
+			}
+			return new Promise(() => {});
+		},
+	} as unknown as AcpClient;
+	const { createTurn } = createTurnLifecycle({
+		lives: new Map(),
+		claims: new Map(),
+		pendingSteers: new PendingSteers(),
+		syncOf: () => undefined,
+		reportedWindows: new Map(),
+		log: undefined,
+	});
+	const turn = createTurn({
+		key: "fake\u0000",
+		agent: fakeAgent(),
+		modelId: "fake",
+		acp,
+		sessionId: "s",
+		instance: undefined,
+		controller: new AbortController(),
+		native: true,
+		steering: false,
+		onRawUpdate: undefined,
+	});
+	turn.startPrompt({ payload: null, commit: () => {}, steers: [] });
+	assert.deepEqual(turn.activeToolIdentities("t"), ["Bash", "Shell"]);
 });
