@@ -218,7 +218,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	const isCurrent = (turn: LiveTurn): boolean => turn.instance !== undefined && turn.instance === turn.acp.instance(turn.sessionId);
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
 	const { createTurn, awaitTool } = createTurnLifecycle({ lives, claims, pendingSteers, syncOf, reportedWindows, log });
-	const bridge = createPiToolBridge({ lives, isCurrent, wiringOf, log });
+	const bridge = createPiToolBridge({ lives, claims, isCurrent, wiringOf, log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
 	const answerServerRequest = async (

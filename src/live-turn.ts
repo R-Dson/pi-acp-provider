@@ -132,6 +132,23 @@ export function piToolRef(toolName: string | undefined, title: string | undefine
 	return undefined;
 }
 
+/** Whether a reported call names Pi's tool `name`, by a structured identity or its title. */
+function namesTool(entry: ToolEntry, name: string): boolean {
+	if (piToolRef(undefined, entry.title) === name) return true;
+	return entry.identities.some((identity) => typeof identity === "string" && PI_TOOL_NAME.exec(identity)?.[1] === name);
+}
+
+/**
+ * The one row an agent reported for this call under the tool's bare name (`echo`), with no structured identity.
+ * WHY: such a report names no tool in a form `namesTool` knows; it is taken for the call only with equal, non-empty
+ * arguments and when no other row qualifies, since input alone (`{}`, or a row with another title) matches unrelated rows.
+ */
+function plainReport(entries: readonly ToolEntry[], name: string, args: Record<string, unknown>): ToolEntry | undefined {
+	if (Object.keys(args).length === 0) return undefined;
+	const plain = entries.filter((entry) => entry.identities.length === 0 && entry.title?.trim() === name && sameJson(entry.rawInput, args));
+	return plain.length === 1 ? plain[0] : undefined;
+}
+
 function notifyWaiters(entry: ToolEntry, force = false): void {
 	const final = force || isFinalStatus(entry.state.status);
 	for (const waiter of [...entry.waiters]) {
@@ -226,6 +243,16 @@ export class LiveTurn {
 		return this.#piCalls.has(toolCallId);
 	}
 
+	/** How many Pi tool calls still wait for Pi's result. */
+	get pendingPiCalls(): number {
+		return this.#piCalls.size;
+	}
+
+	/** Whether the turn ended: its last prompt settled and no queued prompt took over. */
+	get hasEnded(): boolean {
+		return this.#outcome !== null;
+	}
+
 	/** Whether `toolCallId` is a mirrored tool call registered by this turn. */
 	hasMirror(toolCallId: string): boolean {
 		return this.#mirrors.has(toolCallId);
@@ -290,13 +317,11 @@ export class LiveTurn {
 		const cancelled: McpCallResult = { content: [{ type: "text", text: "The tool call was cancelled." }], isError: true };
 		if (signal.aborted) return Promise.resolve(cancelled);
 		// The agent's own report of this call is shown by Pi's tool row instead.
-		for (const entry of [...this.#tools.values()].reverse()) {
-			if (entry.piOwned || isFinalStatus(entry.state.status)) continue;
-			if (piToolRef(undefined, entry.title) === name || sameJson(entry.rawInput, args)) {
-				entry.piOwned = true;
-				break;
-			}
-		}
+		// WARN: only a row that names this tool may be claimed; input alone (often `{}`) matches unrelated rows.
+		const open = [...this.#tools.values()].reverse().filter((entry) => !entry.piOwned && !isFinalStatus(entry.state.status));
+		const naming = open.filter((entry) => namesTool(entry, name));
+		const report = naming.find((entry) => sameJson(entry.rawInput, args)) ?? naming[0] ?? plainReport(open, name, args);
+		if (report) report.piOwned = true;
 		// A mirrored row Pi is waiting on would block it from running this call, which the agent waits on.
 		for (const entry of this.#tools.values()) {
 			if (entry.waiters.size === 0) continue;

@@ -7,6 +7,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
 import { PiMcpServer, flattenRootCombinators, toMcpTool, type McpCall, type PiMcpServerOptions } from "../src/mcp-server.ts";
 
 const servers: PiMcpServer[] = [];
@@ -314,13 +315,21 @@ test("http MCP aborts only the calls of the POST whose client went away", { time
 	const other = rawPost(endpoint.url, headers, callWith(7, {}));
 	await calls.startedCount(3);
 	batch.disconnect();
-	await new Promise((resolve) => setTimeout(resolve, 50));
-	assert.ok(calls.started[1]!.signal.aborted, "the gone POST's pending call");
+	await abortOf(calls.started[1]!.signal, "the gone POST's pending call");
+	// WHY: a response's close aborts all of its calls in one go, so another POST's call would be aborted by now.
 	assert.equal(calls.started[2]!.signal.aborted, false, "another POST's call that reuses a finished id");
 	other.disconnect();
-	await new Promise((resolve) => setTimeout(resolve, 50));
-	assert.ok(calls.started[2]!.signal.aborted);
+	await abortOf(calls.started[2]!.signal, "the other POST's call once its client went away");
 });
+
+/** Resolves when `signal` aborts; fails after `ms`. */
+function abortOf(signal: AbortSignal, what: string, ms = 2000): Promise<void> {
+	if (signal.aborted) return Promise.resolve();
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`${what} was not aborted within ${ms}ms`)), ms);
+		signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
+	});
+}
 
 test("http MCP answers 400 to a malformed agent path and keeps serving", async () => {
 	const server = await startServer();
@@ -547,4 +556,83 @@ test("flattenRootCombinators handles nested combinators, conflicting properties,
 	const cyclic: Record<string, unknown> = { type: "object" };
 	cyclic.self = cyclic;
 	assert.equal(toMcpTool({ name: "cyclic", description: "Cyclic", parameters: cyclic }), null);
+});
+
+test("only stdio MCP advertises tools.listChanged, since HTTP never sends it", async () => {
+	const server = await startServer();
+	const endpoint = httpEndpoint(server);
+	const overHttp = await endpoint.send(initialize);
+	assert.deepEqual(overHttp.json?.result?.capabilities, { tools: {} });
+	const nonce = server.mint("a");
+	const hello = helloFor(server, "a", nonce);
+	const overStdio = await rawRelay(server, [line(hello) + line(initialize)]);
+	assert.deepEqual(overStdio.replies[0]?.result?.capabilities, { tools: { listChanged: true } });
+});
+
+test("stdio MCP closes a connection whose first line is not JSON, or that sends no handshake in time", async () => {
+	const server = await startServer([], { helloTimeoutMs: 50 });
+	const malformed = await rawRelay(server, ["not json\n"]);
+	assert.equal(malformed.closed, true, "a malformed handshake line");
+	const silent = await rawRelay(server, []);
+	assert.equal(silent.closed, true, "no handshake");
+	const good = await rawRelay(server, [line(helloFor(server, "a", server.mint("a"))), line(listTools)]);
+	assert.equal(good.closed, false, "an authenticated connection has no idle timeout");
+	assert.equal(good.replies.length, 1);
+});
+
+/** Runs the stdio relay of `entry` with its environment changed by `env`; ends its stdin once `input` is written. */
+async function runRelay(entry: { command: string; args: string[]; env: { name: string; value: string }[] }, env: Record<string, string>, input: string) {
+	const child = spawn(entry.command, entry.args, {
+		env: { ...process.env, ...Object.fromEntries(entry.env.map((variable) => [variable.name, variable.value])), ...env },
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", (chunk) => (stdout += chunk));
+	child.stderr.on("data", (chunk) => (stderr += chunk));
+	child.stdin.on("error", () => {});
+	const exited = once(child, "exit") as Promise<[number | null, NodeJS.Signals | null]>;
+	const answered = new Promise<void>((resolve) => child.stdout.on("data", () => stdout.includes("\n") && resolve()));
+	const timer = setTimeout(() => child.kill(), 5000);
+	child.stdin.write(input);
+	// WHY: wait for the reply or the exit itself; a watchdog kill ends this wait too and fails the assertion below.
+	if (input) await Promise.race([answered, exited]);
+	child.stdin.end();
+	const [code, signal] = await exited;
+	clearTimeout(timer);
+	assert.equal(signal, null, `the relay was killed by the 5s watchdog; stderr: ${stderr}`);
+	return { code, stdout, stderr };
+}
+
+test("the stdio relay exits non-zero with a reason when the server refuses its handshake, and 0 after a normal session", async () => {
+	const server = await startServer();
+	const nonce = server.mint("a");
+	const entry = server.serverFor("a", "stdio", nonce);
+	assert.ok("env" in entry);
+	const refused = await runRelay(entry, { PI_MCP_TOKEN: "0".repeat(64) }, "");
+	assert.equal(refused.code, 1);
+	assert.match(refused.stderr, /mcp-relay: .*closed the connection without answering/);
+	const served = await runRelay(entry, {}, line(listTools));
+	assert.equal(served.code, 0, served.stderr);
+	assert.equal(JSON.parse(served.stdout.trim()).result.tools[0].name, "echo");
+});
+
+test("stdio MCP closes an unauthenticated connection at its handshake deadline even while bytes keep arriving", async () => {
+	const server = await startServer([], { helloTimeoutMs: 100 });
+	const entry = server.serverFor("a", "stdio", server.mint("a"));
+	assert.ok("args" in entry);
+	const socket = connect(entry.args[1]!);
+	socket.on("error", () => {});
+	await once(socket, "connect");
+	const closed = new Promise<boolean>((resolve) => socket.once("close", () => resolve(true)));
+	socket.write('{"token":"');
+	// A byte every 20 ms: an idle timeout of 100 ms would never fire.
+	const trickle = setInterval(() => socket.writable && socket.write("x"), 20);
+	try {
+		const wasClosed = await Promise.race([closed, new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000))]);
+		assert.equal(wasClosed, true, "the incomplete handshake outlived its deadline");
+	} finally {
+		clearInterval(trickle);
+		socket.destroy();
+	}
 });

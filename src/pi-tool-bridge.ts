@@ -8,12 +8,14 @@ import { PI_TOOL_NAME, sameJson, type LiveTurn } from "./live-turn.ts";
 
 export interface PiToolBridgeDeps {
 	lives: Map<string, LiveTurn>;
+	/** Requests that own a `LiveTurn.key` while they set up; their tool lists must outlive a session reset. */
+	claims: ReadonlyMap<string, unknown>;
 	isCurrent: (turn: LiveTurn) => boolean;
 	wiringOf: (client: AcpClient) => Map<string, string>;
 	log: ((message: string) => void) | undefined;
 }
 
-export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBridgeDeps) {
+export function createPiToolBridge({ lives, claims, isCurrent, wiringOf, log }: PiToolBridgeDeps) {
 	/** The tools served to each agent in each conversation, by `LiveTurn.key`, from that conversation's latest Pi context. */
 	const served = new Map<string, McpTool[]>();
 	/** The `served` key each minted MCP nonce lists and calls tools from, until it is revoked. */
@@ -21,6 +23,13 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 	const revokeNonce = (nonce: string): void => {
 		nonceServed.delete(nonce);
 		mcp?.revoke(nonce);
+		pruneServed();
+	};
+	/** Drops the tool lists no request, live turn or MCP nonce refers to any longer. */
+	const pruneServed = (keep?: string): void => {
+		const used = new Set<string>([...nonceServed.values(), ...claims.keys(), ...[...lives.values()].map((turn) => turn.key)]);
+		if (keep !== undefined) used.add(keep);
+		for (const key of served.keys()) if (!used.has(key)) served.delete(key);
 	};
 	let mcp: PiMcpServer | null = null;
 	/** The ACP session each bound MCP nonce belongs to; a call is accepted only for the live turn's session. */
@@ -29,6 +38,11 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 	const mintedNonces = new WeakMap<Record<string, unknown>, string>();
 	const liveOn = (client: AcpClient, sessionId: string | undefined): LiveTurn | undefined =>
 		[...lives.values()].find((turn) => turn.acp === client && turn.sessionId === sessionId && isCurrent(turn));
+	/** The current turn of the session the MCP nonce is bound to, if any. */
+	const turnOfNonce = (nonce: string): LiveTurn | undefined => {
+		const owner = nonceSessions.get(nonce);
+		return owner && [...lives.values()].find((candidate) => candidate.agent.id === owner.agentId && candidate.instance === owner.instance && isCurrent(candidate));
+	};
 
 	/**
 	 * Whether a permission request is for a call of Pi's own tool, judged by structure only: it
@@ -76,7 +90,12 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 	 */
 	async function mcpServer(agent: AcpAgentConfig): Promise<PiMcpServer | null> {
 		if (agent.piTools === "off") return null;
-		mcp ??= new PiMcpServer({ tools: (_agentId, nonce) => served.get(nonceServed.get(nonce) ?? "") ?? [], call: handleMcpCall, log });
+		mcp ??= new PiMcpServer({
+			tools: (_agentId, nonce) => served.get(nonceServed.get(nonce) ?? "") ?? [],
+			call: handleMcpCall,
+			admit: (_agentId, nonce) => turnOfNonce(nonce) ?? null,
+			log,
+		});
 		try {
 			await mcp.start();
 			return mcp;
@@ -102,6 +121,7 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 		});
 		const previous = served.get(servedKey);
 		served.set(servedKey, tools);
+		pruneServed(servedKey);
 		if (previous && !sameJson(previous, tools)) mcp?.notifyToolsChanged(agent.id);
 	}
 
@@ -154,13 +174,14 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 
 	/** An MCP `tools/call` from the agent: becomes a Pi tool call in the running turn. */
 	function handleMcpCall(call: McpCall): Promise<McpCallResult> {
-		const owner = nonceSessions.get(call.nonce);
-		const turn =
-			owner &&
-			[...lives.values()].find(
-				(candidate) => candidate.agent.id === owner.agentId && candidate.instance === owner.instance && isCurrent(candidate),
-			);
-		if (!turn || turn.agent.id !== call.agentId || !turn.isAccepting) {
+		const turn = turnOfNonce(call.nonce);
+		if (
+			!turn ||
+			// WHY: a call admitted in an earlier turn (or between turns) belongs to that turn's context, not this one's.
+			turn !== call.admission ||
+			turn.agent.id !== call.agentId ||
+			!turn.isAccepting
+		) {
 			return Promise.reject(new Error("Pi is not running a turn for this agent, so its tools are unavailable."));
 		}
 		if (!(served.get(turn.key) ?? []).some((tool) => tool.name === call.name)) {
@@ -178,6 +199,7 @@ export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBr
 		dispose(): void {
 			nonceSessions.clear();
 			nonceServed.clear();
+			served.clear();
 			mcp?.dispose();
 			mcp = null;
 		},

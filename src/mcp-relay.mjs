@@ -17,16 +17,28 @@ if (!socketPath || !token || !agent || !session) {
 	process.exit(2);
 }
 
+let answered = false;
 const socket = connect(socketPath, () => {
 	socket.write(`${JSON.stringify({ token, agent, session })}\n`);
 	process.stdin.pipe(socket);
 	socket.pipe(process.stdout);
 });
+socket.once("data", () => (answered = true));
 socket.on("error", (error) => {
 	process.stderr.write(`mcp-relay: ${error.message}\n`);
 	process.exit(1);
 });
-socket.on("close", () => process.exit(0));
+socket.on("close", () => {
+	// WHY: the server closes a connection whose handshake it refused without a word; an agent that sees a
+	// clean exit would report nothing.
+	if (!answered) {
+		process.stderr.write("mcp-relay: Pi's MCP server closed the connection without answering; the session's token was refused or the session ended\n");
+		process.exitCode = 1;
+	}
+	// WHY: not process.exit, so stdout can still drain the last reply.
+	process.stdin.unpipe(socket);
+	process.stdin.destroy();
+});
 process.stdin.on("end", () => socket.end());
 process.stdin.on("error", () => socket.end());
 process.stdout.on("error", () => socket.destroy());
