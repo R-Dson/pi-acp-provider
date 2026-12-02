@@ -700,6 +700,20 @@ test("stored models are restored without spawning when network is not allowed", 
 	assert.equal(offline.provider.getModels()[1]?.thinkingLevelMap?.high, "high");
 });
 
+test("stored models passed at creation are listed before any refresh", async () => {
+	const discovered = makeProvider([modelsAgent("config")]);
+	const first = storeContext();
+	await discovered.provider.refreshModels?.(first.context);
+	const stored = first.persisted()?.models as Model<Api>[] | undefined;
+	assert.ok(stored);
+
+	const seeded = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], { storedModels: stored });
+	assert.deepEqual(
+		seeded.provider.getModels().map((model) => model.id),
+		["fake", "fake/fast", "fake/smart"],
+	);
+});
+
 test("agents without model support list only their default model after discovery", async () => {
 	const handle = makeProvider();
 	await handle.provider.refreshModels?.(storeContext().context);

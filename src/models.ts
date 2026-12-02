@@ -70,7 +70,7 @@ export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentCon
 }
 
 export function createModelCatalog(
-	options: { config: AcpProviderConfig },
+	options: { config: AcpProviderConfig; storedModels?: readonly Model<Api>[] | undefined },
 	agents: ReadonlyMap<string, AcpAgentConfig>,
 	getClient: (agent: AcpAgentConfig) => AcpClient,
 	log: ((message: string) => void) | undefined,
@@ -79,6 +79,26 @@ export function createModelCatalog(
 	const discovered = new Map<string, Model<Api>[]>();
 	/** The context window each model's agent last reported in `usage_update.size`, by Pi model id. */
 	const reportedWindows = new Map<string, number>();
+
+	/** Adopts persisted models for agents not yet discovered in this process. */
+	function restore(storedModels: readonly Model<Api>[]): void {
+		const restored = new Map<string, Model<Api>[]>();
+		for (const model of storedModels) {
+			const owner = parseModelId(model.id, agents)?.agent.id;
+			if (!owner) continue;
+			const stored: unknown = "contextWindow" in model ? model.contextWindow : undefined;
+			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
+			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
+			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
+			if (window !== DEFAULT_CONTEXT_WINDOW && !reportedWindows.has(model.id)) reportedWindows.set(model.id, window);
+			if (discovered.has(owner)) continue;
+			const list = restored.get(owner) ?? [];
+			list.push({ ...model, contextWindow: window });
+			restored.set(owner, list);
+		}
+		for (const [owner, list] of restored) discovered.set(owner, list);
+	}
+	if (options.storedModels) restore(options.storedModels);
 	// WARN: Pi reads `contextWindow` from the selected model and replaces that only on model selection or
 	// provider registration, so a reported size takes effect when the catalogue is next published, not mid-session.
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
@@ -135,21 +155,7 @@ export function createModelCatalog(
 
 	/** Restores the persisted catalog, then rediscovers every agent; failed agents keep their old list. */
 	const refreshModels = async (context: RefreshModelsContext): Promise<void> => {
-		const restored = new Map<string, Model<Api>[]>();
-		for (const model of context.stored?.models ?? []) {
-			const owner = parseModelId(model.id, agents)?.agent.id;
-			if (!owner) continue;
-			const stored: unknown = "contextWindow" in model ? model.contextWindow : undefined;
-			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
-			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
-			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
-			if (window !== DEFAULT_CONTEXT_WINDOW && !reportedWindows.has(model.id)) reportedWindows.set(model.id, window);
-			if (discovered.has(owner)) continue;
-			const list = restored.get(owner) ?? [];
-			list.push({ ...(model as Model<Api>), contextWindow: window });
-			restored.set(owner, list);
-		}
-		for (const [owner, list] of restored) discovered.set(owner, list);
+		restore((context.stored?.models ?? []) as Model<Api>[]);
 		if (context.allowNetwork) {
 			await Promise.all(
 				options.config.agents.map((agent) =>

@@ -49,6 +49,27 @@ function withSettings(settings: unknown, fn: () => void | Promise<void>) {
 	});
 }
 
+/** The models the registered provider lists right after registration, before any refresh. */
+function registeredModelIds(storeText: string | undefined): string[] {
+	if (storeText !== undefined) writeFileSync(join(process.env.PI_CODING_AGENT_DIR ?? "", "models-store.json"), storeText);
+	const { pi, providers } = makeFakePi();
+	acpExtension(pi);
+	return (providers[0] as { getModels: () => { id: string }[] }).getModels().map((model) => model.id);
+}
+
+test("the persisted acp catalogue is listed from registration", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		const store = { acp: { checkedAt: 0, models: [{ id: "fake" }, { id: "fake/fast" }, { id: "other/x" }, { name: "no id" }] } };
+		assert.deepEqual(registeredModelIds(JSON.stringify(store)), ["fake", "fake/fast"]);
+	}));
+
+test("a missing or malformed models store leaves only the default models", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		assert.deepEqual(registeredModelIds(undefined), ["fake"]);
+		assert.deepEqual(registeredModelIds("{not json"), ["fake"]);
+		assert.deepEqual(registeredModelIds(JSON.stringify({ acp: { models: "x" } })), ["fake"]);
+	}));
+
 test("agents from settings.json become acp models", () =>
 	withSettings(
 		{ acp: { agents: { copilot: { command: "copilot", args: ["--acp"] }, gemini: { name: "Gemini", command: "gemini" } } } },

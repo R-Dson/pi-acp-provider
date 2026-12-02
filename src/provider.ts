@@ -103,6 +103,8 @@ export interface AcpProviderOptions {
 	cancelGraceMs?: number;
 	/** Maximum byte length of a single JSON-RPC line from an agent's stdout (default 64 MiB). */
 	maxLineBytes?: number;
+	/** The persisted catalogue, listed from registration instead of after Pi's first model refresh. */
+	storedModels?: readonly Model<Api>[] | undefined;
 }
 
 export interface AcpProviderHandle {

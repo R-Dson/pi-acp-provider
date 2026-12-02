@@ -7,9 +7,11 @@
  * session shutdown so no orphans remain.
  */
 
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { autoReject } from "./acp.ts";
+import { autoReject, isRecord } from "./acp.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
 import { ACP_PROVIDER_ID, createAcpProvider, type PermissionPolicy } from "./provider.ts";
@@ -31,6 +33,24 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
 	};
 }
 
+/**
+ * The `acp` catalogue Pi persisted in `models-store.json`; none when the file is missing or malformed.
+ * WHY: Pi hands this catalogue over only through a model refresh, and at startup an unawaited
+ * registration refresh can supersede the awaited one, so print mode, `--list-models` and routers
+ * resolving models would otherwise see just the default `acp/<agent id>` models.
+ */
+export function loadStoredModels(path: string): Model<Api>[] | undefined {
+	let json: unknown;
+	try {
+		json = JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		return undefined;
+	}
+	const entry = isRecord(json) ? json[ACP_PROVIDER_ID] : undefined;
+	if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
+	return entry.models.filter((model): model is Model<Api> => isRecord(model) && typeof model.id === "string");
+}
+
 export default function acpExtension(pi: ExtensionAPI): void {
 	const settingsPath = join(getAgentDir(), "settings.json");
 	const config = resolveConfig({ settings: loadSettings(settingsPath), env: process.env });
@@ -40,6 +60,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const handle = createAcpProvider({
 		config,
 		log,
+		storedModels: loadStoredModels(join(getAgentDir(), "models-store.json")),
 		...(config.autoApproveTools ? {} : { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
