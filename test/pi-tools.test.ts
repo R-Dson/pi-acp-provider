@@ -1018,6 +1018,74 @@ test("cache-warming requests do not reach the agent", async () => {
 	assert.deepEqual(message.content, []);
 });
 
+test("two messages with identical timestamps and lengths are both delivered without collision", async () => {
+	const handle = makeProvider([agent({ piTools: "off" })]);
+	const sameStamp = ++clock;
+	const first: Message = { role: "user", content: [{ type: "text", text: "ECHO alpha" }], timestamp: sameStamp };
+	const reply = await step(handle, [first]);
+	assert.equal(reply.stopReason, "stop");
+	assert.match(textOf(reply), /ECHO alpha/);
+	// Same role, same millisecond timestamp, exact same character length, different content.
+	const second: Message = { role: "user", content: [{ type: "text", text: "ECHO omega" }], timestamp: sameStamp };
+	const messages: Message[] = [first, reply, second];
+	const next = await capture(handle, messages);
+	assert.equal(next.message.stopReason, "stop");
+	assert.equal(next.prompt, "ECHO omega");
+});
+
+test("MCP disconnect during Pi tool execution settles cleanly and keeps the session usable", async () => {
+	const handle = makeProvider([agent({ env: { FAKE_MCP_DROP: "1" } })], { nativeTools: () => true });
+	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	assert.equal(first.stopReason, "toolUse");
+	const call = first.content.find((block) => block.type === "toolCall");
+	assert.ok(call);
+	// Wait past the fake agent's 50ms disconnect before Pi returns the tool result.
+	await new Promise((resolve) => setTimeout(resolve, 150));
+	messages.push(first, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "echoed hi" }],
+		details: {},
+		isError: false,
+		timestamp: ++clock,
+	} as Message);
+	const second = await step(handle, messages);
+	assert.equal(second.stopReason, "stop");
+	assert.match(textOf(second), /MCP-DROPPED/);
+	messages.push(second, user("ECHO still alive"));
+	const third = await step(handle, messages);
+	assert.equal(third.stopReason, "stop");
+	assert.match(textOf(third), /ECHO still alive/);
+});
+
+test("MCP tool loadout changes during a session update tools/list and notify stdio clients", async () => {
+	const extraTool: Tool = {
+		name: "ping",
+		description: "Pings",
+		parameters: Type.Object({}),
+	};
+	const handle = makeProvider([agent({ mcpTransport: "stdio" })]);
+	const messages: Message[] = [user("MCPLIST first")];
+	const runWithTools = async (tools: Tool[]) => {
+		const context = normalizeContext({ tools, messages });
+		const last = (await collect(handle.provider.streamSimple(model(handle), context, {}))).at(-1);
+		assert.ok(last?.type === "done");
+		return last.message;
+	};
+	const first = await runWithTools([echoTool]);
+	assert.match(textOf(first), /MCPLIST<<<names=echo;changed=0>>>/);
+
+	messages.push(first, user("MCPLIST added"));
+	const second = await runWithTools([echoTool, extraTool]);
+	assert.match(textOf(second), /MCPLIST<<<names=echo,ping;changed=1>>>/);
+
+	messages.push(second, user("MCPLIST removed"));
+	const third = await runWithTools([extraTool]);
+	assert.match(textOf(third), /MCPLIST<<<names=ping;changed=2>>>/);
+});
+
 test("top-level combinators are flattened for MCP, with the constraint in the description", () => {
 	const { schema, note } = flattenRootCombinators({
 		type: "object",

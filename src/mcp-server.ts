@@ -35,6 +35,9 @@ const IS_WINDOWS = process.platform === "win32";
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 /** The relay's handshake line is a few hundred bytes; this bounds what an unauthenticated peer can make Pi buffer. */
 const MAX_HELLO_BYTES = 4096;
+/** Caps concurrent loopback HTTP connections so a misbehaving peer cannot exhaust sockets or file descriptors. */
+const MAX_CONNECTIONS = 256;
+const UNSAFE_SCHEMA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface McpTool {
 	name: string;
@@ -78,23 +81,33 @@ type JsonRpcId = string | number;
 const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
 
 /**
- * Some agents (Claude Code) drop a tool whose schema has a top-level
- * combinator. Flatten it into one object, keeping the root properties first,
- * and state the lost constraint in the description; Pi still validates the
- * arguments against the full schema.
+ * Lossy compatibility transform for agents (Claude Code) that drop tools with a
+ * top-level combinator. Flattens top-level `anyOf`, `oneOf`, and `allOf` into
+ * one object schema, keeping root properties first and the first branch
+ * definition when property names collide. Nested combinators are left as-is and
+ * branch-level constraints (such as `additionalProperties` or `enum`) can be
+ * dropped; the returned note summarizes the top-level parameter groups, and Pi
+ * still validates tool arguments against the original schema.
  */
 export function flattenRootCombinators(schema: Record<string, unknown>): { schema: Record<string, unknown>; note?: string } {
 	const present = ROOT_COMBINATORS.filter((key) => Array.isArray(schema[key]));
 	if (present.length === 0) return { schema };
 	const { anyOf: _anyOf, oneOf: _oneOf, allOf: _allOf, ...rest } = schema;
-	const properties: Record<string, unknown> = isRecord(schema.properties) ? { ...schema.properties } : {};
+	const properties: Record<string, unknown> = {};
+	if (isRecord(schema.properties)) {
+		for (const [name, value] of Object.entries(schema.properties)) {
+			if (!UNSAFE_SCHEMA_KEYS.has(name)) properties[name] = value;
+		}
+	}
 	const required = new Set(Array.isArray(schema.required) ? schema.required.filter((key) => typeof key === "string") : []);
 	const groups: string[] = [];
 	for (const key of present) {
 		for (const branch of schema[key] as unknown[]) {
 			if (!isRecord(branch)) continue;
 			const branchProps = isRecord(branch.properties) ? branch.properties : {};
-			for (const [name, value] of Object.entries(branchProps)) if (!(name in properties)) properties[name] = value;
+			for (const [name, value] of Object.entries(branchProps)) {
+				if (!UNSAFE_SCHEMA_KEYS.has(name) && !Object.hasOwn(properties, name)) properties[name] = value;
+			}
 			const branchRequired = Array.isArray(branch.required) ? branch.required.filter((name) => typeof name === "string") : [];
 			if (key === "allOf") for (const name of branchRequired) required.add(name);
 			else groups.push((branchRequired.length > 0 ? branchRequired : Object.keys(branchProps)).join(", "));
@@ -113,10 +126,15 @@ export function flattenRootCombinators(schema: Record<string, unknown>): { schem
 	return note ? { schema: flat, note } : { schema: flat };
 }
 
-/** A Pi tool as an MCP tool; null when its parameters are not an object schema, which MCP requires. */
+/** A Pi tool as an MCP tool; null when its parameters are not a serializable object schema, which MCP requires. */
 export function toMcpTool(tool: { name: string; description: string; parameters: unknown }): McpTool | null {
 	// The JSON round trip drops TypeBox's symbol-keyed metadata.
-	const parameters: unknown = JSON.parse(JSON.stringify(tool.parameters ?? {}));
+	let parameters: unknown;
+	try {
+		parameters = JSON.parse(JSON.stringify(tool.parameters ?? {}));
+	} catch {
+		return null;
+	}
 	if (!isRecord(parameters)) return null;
 	const { schema, note } = flattenRootCombinators(parameters);
 	if (schema.type !== "object") return null;
@@ -224,8 +242,8 @@ export class PiMcpServer {
 	private socketServer: NetServer | null = null;
 	private socketDir: string | null = null;
 	private socketPath = "";
-	/** Authenticated stdio connections, with the agent and session nonce they named. */
-	private readonly sockets = new Map<Socket, { agentId: string; nonce: string }>();
+	/** Authenticated stdio connections, with the agent, session nonce, and in-flight calls they own. */
+	private readonly sockets = new Map<Socket, { agentId: string; nonce: string; inflight: Inflight }>();
 	/** Minted session nonces, by nonce, with the agent each was minted for. */
 	private readonly nonces = new Map<string, string>();
 	/**
@@ -292,6 +310,7 @@ export class PiMcpServer {
 		for (const [socket, owner] of this.sockets) {
 			if (owner.nonce !== nonce) continue;
 			this.sockets.delete(socket);
+			abortAll(owner.inflight);
 			socket.destroy();
 		}
 	}
@@ -322,7 +341,9 @@ export class PiMcpServer {
 	/** Tells `agentId`'s stdio connections that its tool list changed. */
 	notifyToolsChanged(agentId: string): void {
 		for (const [socket, owner] of this.sockets) {
-			if (owner.agentId === agentId) socket.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n`);
+			if (owner.agentId === agentId && socket.writable) {
+				socket.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/tools/list_changed" })}\n`);
+			}
 		}
 	}
 
@@ -337,7 +358,10 @@ export class PiMcpServer {
 		this.http?.close();
 		this.http?.closeAllConnections();
 		this.socketServer?.close();
-		for (const socket of this.sockets.keys()) socket.destroy();
+		for (const [socket, owner] of this.sockets) {
+			abortAll(owner.inflight);
+			socket.destroy();
+		}
 		this.sockets.clear();
 		for (const session of this.httpSessions.values()) abortAll(session.inflight);
 		this.httpSessions.clear();
@@ -427,6 +451,8 @@ export class PiMcpServer {
 		// A tool call stays open while Pi runs the tool, which can wait on the user.
 		server.requestTimeout = 0;
 		server.timeout = 0;
+		server.maxConnections = MAX_CONNECTIONS;
+		server.on("drop", () => this.options.log?.(`mcp http server dropped a connection at limit ${MAX_CONNECTIONS}`));
 		this.http = server;
 		return new Promise((resolve, reject) => {
 			server.once("error", reject);
@@ -440,7 +466,8 @@ export class PiMcpServer {
 	}
 
 	private async serveHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
-		const match = /^\/mcp\/([^/?]+)\/([^/?]+)/.exec(request.url ?? "");
+		const path = (request.url ?? "").split("?", 1)[0] ?? "";
+		const match = /^\/mcp\/([^/]+)\/([^/]+)\/?$/.exec(path);
 		if (!match?.[1] || !match[2]) return void response.writeHead(404).end();
 		const agentId = decodePathSegment(match[1]);
 		if (agentId === null) return void response.writeHead(400).end();
@@ -508,6 +535,7 @@ export class PiMcpServer {
 		const replies = (await Promise.all(messages.map((message) => this.handle(message, agentId, nonce, inflight, owned)))).filter(
 			(reply): reply is object => reply !== null,
 		);
+		if (response.destroyed || response.writableEnded) return;
 		if (replies.length === 0) return void response.writeHead(202, headers).end();
 		response.writeHead(200, headers).end(JSON.stringify(Array.isArray(body) ? replies : replies[0]));
 	}
@@ -560,7 +588,7 @@ export class PiMcpServer {
 					return;
 				}
 				owner = { agentId: agent, nonce: session };
-				this.sockets.set(socket, owner);
+				this.sockets.set(socket, { ...owner, inflight });
 				return;
 			}
 			if (!this.sockets.has(socket)) return;

@@ -212,6 +212,8 @@ export interface AcpProviderOptions {
 	nativeTools?: () => boolean;
 	/** How long a cancelled prompt gets to answer before its ACP session is replaced (default 5 s). */
 	cancelGraceMs?: number;
+	/** Maximum byte length of a single JSON-RPC line from an agent's stdout (default 64 MiB). */
+	maxLineBytes?: number;
 }
 
 export interface AcpProviderHandle {
@@ -409,7 +411,7 @@ interface ToolEntry {
 
 interface PiCall {
 	name: string;
-	resolve: (result: McpCallResult) => void;
+	settle: (result: McpCallResult) => void;
 }
 
 /** One `session/prompt` of a turn and what it delivers once the agent accepts it. */
@@ -744,6 +746,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			cwd: clientCwd,
 			handshakeTimeoutMs: options.config.handshakeTimeoutMs,
 			cancelGraceMs: options.cancelGraceMs,
+			maxLineBytes: options.maxLineBytes,
 			onServerRequest: (request) => answerServerRequest(agent, client, isolated, request),
 			onSessionEnd: onSessionEnd && ((sessionId) => onSessionEnd(client, sessionId)),
 			log: log && ((message) => log(`${agent.id}: ${message}`)),
@@ -935,6 +938,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			timestamp: Date.now(),
 		};
 		const writer = createMessageWriter(stream, message);
+		writers.set(stream, writer);
 		const target = parseModelId(model.id, agents);
 		if (!target) {
 			writer.fail("error", `Unknown ACP agent '${model.id}'. Configure it under "acp.agents" in ~/.pi/agent/settings.json.`);
@@ -967,7 +971,10 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			return;
 		}
 
-		live?.unbindAbort?.();
+		if (live) {
+			live.unbindAbort?.();
+			settleAllPiCalls(live, "The turn ended before Pi ran this tool.");
+		}
 		claims.get(key)?.abort();
 		claims.delete(key);
 		lives.delete(key);
@@ -1233,9 +1240,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			}
 		}
 		for (const [index, result] of results.entries()) {
-			const call = turn.piCalls.get(result.toolCallId);
-			if (!call) continue;
-			turn.piCalls.delete(result.toolCallId);
+			if (!turn.piCalls.has(result.toolCallId)) continue;
 			const reply = toMcpResult(result);
 			if (!steerDelivered && index === results.length - 1) {
 				// WHY: MCP results carry images whatever the agent's prompt capabilities say.
@@ -1243,17 +1248,16 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 				const texts = blocks.flatMap((block) => (block.type === "text" ? [block.text] : []));
 				const images = blocks.flatMap((block) => (block.type === "image" ? [block] : []));
 				const attached = images.length > 0 ? `\n[${images.length} image(s) attached after this message]` : "";
-				reply.content.push(
-					{
-						type: "text",
-						text: `<user-message>\nThe user sent this while the tool ran. Take it into account now:\n${texts.join("\n")}${attached}\n</user-message>`,
-					},
-					...images,
+				const steerBlock = tagged(
+					"user-message",
+					`${texts.join("\n")}${attached}`,
+					"The user sent this while the tool ran. Take it into account now:",
 				);
+				reply.content.push(steerBlock, ...images);
 				steerDelivered = true;
 				deliverSteers(turn.key, state, steerKeys);
 			}
-			call.resolve(reply);
+			settlePiCall(turn, result.toolCallId, reply);
 		}
 		if (steerDelivered) return;
 		holdSteers(turn.key, steers);
@@ -1364,6 +1368,21 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		else turn.buffer.push(event);
 	}
 
+	/** Settles one pending Pi tool call, removing it from `turn.piCalls` and detaching its abort listener. */
+	function settlePiCall(turn: LiveTurn, id: string, result: McpCallResult): boolean {
+		const call = turn.piCalls.get(id);
+		if (!call) return false;
+		turn.piCalls.delete(id);
+		call.settle(result);
+		return true;
+	}
+
+	/** Settles every pending Pi tool call of `turn` with an error result. */
+	function settleAllPiCalls(turn: LiveTurn, message: string): void {
+		const result: McpCallResult = { content: [{ type: "text", text: message }], isError: true };
+		for (const id of [...turn.piCalls.keys()]) settlePiCall(turn, id, result);
+	}
+
 	/** An MCP `tools/call` from the agent: becomes a Pi tool call in the running turn. */
 	function handleMcpCall(call: McpCall): Promise<McpCallResult> {
 		const owner = nonceSessions.get(call.nonce);
@@ -1384,6 +1403,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		if (!(served.get(turn.key) ?? []).some((tool) => tool.name === call.name)) {
 			return Promise.reject(new Error(`Pi has no tool named '${call.name}'.`));
 		}
+		const cancelled: McpCallResult = { content: [{ type: "text", text: "The tool call was cancelled." }], isError: true };
+		if (call.signal.aborted) return Promise.resolve(cancelled);
 		// The agent's own report of this call is shown by Pi's tool row instead.
 		for (const entry of [...turn.tools.values()].reverse()) {
 			if (entry.piOwned || entry.state.status === "completed" || entry.state.status === "failed") continue;
@@ -1401,15 +1422,17 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const id = `pi_${randomUUID()}`;
 		turn.issued.add(id);
 		syncOf(turn)?.ours.add(id);
-		return new Promise<McpCallResult>((resolve, reject) => {
+		return new Promise<McpCallResult>((resolve) => {
+			let settled = false;
 			const onAbort = (): void => {
-				turn.piCalls.delete(id);
-				reject(new Error("The tool call was cancelled."));
+				settlePiCall(turn, id, cancelled);
 			};
 			call.signal.addEventListener("abort", onAbort, { once: true });
 			turn.piCalls.set(id, {
 				name: call.name,
-				resolve: (result) => {
+				settle: (result) => {
+					if (settled) return;
+					settled = true;
 					call.signal.removeEventListener("abort", onAbort);
 					resolve(result);
 				},
@@ -1526,10 +1549,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		turn.outcome = outcome;
 		// Mirrored calls the agent never finalized end with what it last reported.
 		for (const entry of turn.tools.values()) notifyWaiters(entry, true);
-		for (const [id, call] of turn.piCalls) {
-			turn.piCalls.delete(id);
-			call.resolve({ content: [{ type: "text", text: "The turn ended before Pi ran this tool." }], isError: true });
-		}
+		settleAllPiCalls(turn, "The turn ended before Pi ran this tool.");
 		turn.attached?.finish(outcome);
 	}
 
@@ -1686,15 +1706,31 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		await context.publish({ persist: { models: next, checkedAt: Date.now() }, update: () => (models = next) });
 	};
 
+	const writers = new WeakMap<AssistantMessageEventStream, MessageWriter>();
+
 	const stream = (
 		model: Model<Api>,
 		context: TranscriptContext,
 		streamOptions?: StreamOptions,
 	): AssistantMessageEventStream => {
 		const events = createAssistantMessageEventStream();
-		runTurn(events, model, context, streamOptions).catch((error: unknown) =>
-			log?.(`stream crashed: ${errorMessage(error)}`),
-		);
+		runTurn(events, model, context, streamOptions).catch((error: unknown) => {
+			const text = errorMessage(error);
+			log?.(`stream crashed: ${text}`);
+			const writer =
+				writers.get(events) ??
+				createMessageWriter(events, {
+					role: "assistant",
+					content: [],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: zeroUsage(),
+					stopReason: "pending",
+					timestamp: Date.now(),
+				});
+			writer.fail("error", `pi-acp-provider failed: ${text}`);
+		});
 		return events;
 	};
 
@@ -1719,6 +1755,10 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		provider,
 		resetSession(nextCwd: string): void {
 			cwd = nextCwd;
+			for (const turn of lives.values()) {
+				turn.unbindAbort?.();
+				settleAllPiCalls(turn, "The turn ended before Pi ran this tool.");
+			}
 			for (const claim of claims.values()) claim.abort();
 			claims.clear();
 			lives.clear();
@@ -1729,6 +1769,10 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		awaitTool,
 		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
 		dispose(): void {
+			for (const turn of lives.values()) {
+				turn.unbindAbort?.();
+				settleAllPiCalls(turn, "The turn ended before Pi ran this tool.");
+			}
 			for (const claim of claims.values()) claim.abort();
 			claims.clear();
 			lives.clear();

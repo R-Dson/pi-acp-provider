@@ -7,7 +7,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { PiMcpServer, type McpCall, type PiMcpServerOptions } from "../src/mcp-server.ts";
+import { PiMcpServer, flattenRootCombinators, toMcpTool, type McpCall, type PiMcpServerOptions } from "../src/mcp-server.ts";
 
 const servers: PiMcpServer[] = [];
 test.afterEach(() => {
@@ -478,4 +478,73 @@ test("disposing a pending start rejects it and leaves no listener or socket dire
 		else process.env.TMPDIR = saved;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("http MCP rejects trailing path segments with 404", async () => {
+	const server = await startServer();
+	const endpoint = httpEndpoint(server);
+	const response = await endpoint.send(listTools, undefined, "POST", `${endpoint.url}/extra`);
+	assert.equal(response.status, 404);
+});
+
+test("stdio MCP aborts an in-flight call on disconnect and synchronously on revoke", async () => {
+	const calls = controlledCalls();
+	const server = await startServer([], { call: calls.call });
+
+	// Disconnect during in-flight tool call
+	const nonce1 = server.mint("a");
+	const conn1 = await relay(server, "a", nonce1, nonce1);
+	conn1.socket.write(`${JSON.stringify(callWith(10, {}))}\n`);
+	await calls.startedCount(1);
+	conn1.socket.destroy();
+	const deadline = Date.now() + 1000;
+	while (!calls.started[0]!.signal.aborted && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	assert.ok(calls.started[0]!.signal.aborted, "disconnecting stdio socket aborts in-flight call");
+
+	// Revoke synchronously aborts in-flight stdio call
+	const nonce2 = server.mint("a");
+	const conn2 = await relay(server, "a", nonce2, nonce2);
+	conn2.socket.write(`${JSON.stringify(callWith(11, {}))}\n`);
+	await calls.startedCount(2);
+	server.revoke(nonce2);
+	assert.ok(calls.started[1]!.signal.aborted, "revoking nonce synchronously aborts in-flight stdio call");
+	await conn2.closed;
+});
+
+test("flattenRootCombinators handles nested combinators, conflicting properties, unsafe keys, and cyclic schemas", () => {
+	const nested: Record<string, unknown> = {
+		type: "object",
+		properties: { shared: { type: "string", description: "root wins" } },
+		oneOf: [
+			{
+				properties: {
+					shared: { type: "number" },
+					target: { type: "string", enum: ["a", "b"] },
+					nested: { anyOf: [{ type: "string" }, { type: "number" }] },
+				},
+				required: ["target"],
+				additionalProperties: false,
+			},
+			{
+				properties: {
+					target: { type: "number" },
+					constructor: { type: "string" },
+				},
+				required: ["target"],
+			},
+		],
+	};
+	const { schema, note } = flattenRootCombinators(nested);
+	const props = schema.properties as Record<string, unknown>;
+	assert.deepEqual(props.shared, { type: "string", description: "root wins" }, "root property wins on conflict");
+	assert.deepEqual(props.target, { type: "string", enum: ["a", "b"] }, "first branch wins on conflict");
+	assert.deepEqual(props.nested, { anyOf: [{ type: "string" }, { type: "number" }] }, "nested combinator is preserved as-is");
+	assert.equal(Object.hasOwn(props, "constructor"), false, "unsafe prototype keys are skipped");
+	assert.match(note ?? "", /exactly one/);
+
+	const cyclic: Record<string, unknown> = { type: "object" };
+	cyclic.self = cyclic;
+	assert.equal(toMcpTool({ name: "cyclic", description: "Cyclic", parameters: cyclic }), null);
 });

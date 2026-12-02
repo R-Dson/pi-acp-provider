@@ -125,7 +125,7 @@ export const AGENT_PRESETS: Readonly<Record<string, AgentPreset>> = {
 /** The preset for `command`, matched by its file name without a Windows extension. */
 export function presetFor(command: string): AgentPreset {
 	const name = basename(command).replace(/\.(exe|cmd|bat)$/i, "");
-	return AGENT_PRESETS[name] ?? {};
+	return Object.hasOwn(AGENT_PRESETS, name) ? (AGENT_PRESETS[name] ?? {}) : {};
 }
 
 const isStringArray = (value: unknown): value is string[] =>
@@ -203,11 +203,17 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 	}
 }
 
+const UNSAFE_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** Merges plain objects key by key; any other value in `override` replaces the base one. */
 export function deepMerge(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
-	const merged: Record<string, unknown> = { ...base };
+	const merged: Record<string, unknown> = {};
+	for (const [key, value] of Object.entries(base)) {
+		if (!UNSAFE_MERGE_KEYS.has(key)) merged[key] = value;
+	}
 	for (const [key, value] of Object.entries(override)) {
-		const current = merged[key];
+		if (UNSAFE_MERGE_KEYS.has(key)) continue;
+		const current = Object.hasOwn(merged, key) ? merged[key] : undefined;
 		merged[key] = isRecord(current) && isRecord(value) ? deepMerge(current, value) : value;
 	}
 	return merged;

@@ -139,7 +139,11 @@ Global keys:
   shared by all agents, cover exits without a session shutdown. A crashed
   agent is respawned with a fresh session on the next prompt; a request that
   was still being prepared when its agent exited fails with a request to send
-  the message again, rather than reaching the respawned agent's sessions.
+  the message again, rather than reaching the respawned agent's sessions. Each
+  NDJSON line from an agent's stdout is capped at 64 MiB by default; an
+  oversized line closes the connection with an error so a runaway agent cannot
+  exhaust host memory. Unexpected provider errors end the Pi stream with an
+  error message instead of leaving the stream open.
 - **Session mapping**: one ACP session per Pi session per agent. Pi sessions
   that stream at the same time in one Pi process (for example an extension's
   side conversation) run in separate ACP sessions of the same agent process,
@@ -159,8 +163,13 @@ Global keys:
   which an extension added to one request only, so a message the session
   received counts only once a later request still holds it, and only if the
   session actually saw it (a transcript leaves out empty replies and cuts the
-  oldest part when it is too long). An edit that removes a message before a
-  later request has held it is not noticed.
+  oldest part when it exceeds 120,000 characters; if the newest message alone
+  exceeds that cap, it is kept and truncated with an explicit truncation note
+  rather than dropped). Messages are keyed by role, timestamp, and a SHA-256
+  digest of their content, so two distinct messages with the same timestamp and
+  length stay distinct; only two messages with identical role, timestamp, and
+  content collide. An edit that removes a message before a later request has
+  held it is not noticed.
 - **Pi's tools**: Pi's current tools are served by an MCP server inside Pi,
   as the server `pi` (`mcp__pi__<tool>` in Claude Code). A call ends the Pi
   message with a real Pi tool call; Pi runs it and the result answers the
@@ -172,7 +181,8 @@ Global keys:
   path, or `PI_MCP_SESSION` for the relay) and its own token, derived from
   the agent id and nonce with a per-process key and compared in constant
   time, so a token works only for the agent and session it was issued for
-  (HTTP answers 401 otherwise). Request bodies and relay request lines are
+  (HTTP answers 401 otherwise). The HTTP server caps concurrent connections at
+  256. Request bodies and relay request lines are
   capped at 8 MiB, and the relay's handshake line, which arrives before the
   connection is authenticated, at 4 KiB. Past a cap, HTTP answers 413 and
   closes the connection without reading the rest, and the relay connection is
@@ -182,6 +192,12 @@ Global keys:
   closed. Over HTTP, `initialize` issues an `Mcp-Session-Id`; a cancellation
   sent in a later POST of that MCP session reaches its call, and `DELETE`
   cancels the session's calls and ends it.
+  Tools whose root schema uses `anyOf`, `oneOf`, or `allOf` are flattened into
+  a single object schema so agents that reject top-level combinators still load
+  them. This flattening is a lossy compatibility transform: nested combinators
+  are not flattened and branch-level constraints (such as `additionalProperties`
+  or `enum`, or conflicting property definitions) can be dropped. Pi still
+  validates every tool call against the original schema.
   A permission request for a Pi tool is approved
   without asking, since Pi applies its own approval when it runs the tool,
   but only when its structure shows it is one: it comes from the running

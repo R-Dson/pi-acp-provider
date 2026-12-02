@@ -12,7 +12,6 @@
 
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createRequire } from "node:module";
-import { createInterface } from "node:readline";
 import {
 	ACP_AUTH_REQUIRED,
 	ACP_PROTOCOL_VERSION,
@@ -65,6 +64,8 @@ export interface AcpClientOptions {
 	onSessionEnd?: ((sessionId: string) => void) | undefined;
 	/** How long a cancelled prompt gets to answer before its session is replaced (default 5 s). */
 	cancelGraceMs?: number | undefined;
+	/** Maximum byte length of a single JSON-RPC line from the agent's stdout (default 64 MiB). */
+	maxLineBytes?: number | undefined;
 	log?: ((message: string) => void) | undefined;
 }
 
@@ -109,6 +110,8 @@ export class AcpRpcError extends Error {
 
 /** How long the next prompt waits for a cancelled turn's final response. */
 const CANCEL_GRACE_MS = 5_000;
+/** Default ceiling for a single NDJSON line from an agent's stdout, preventing unbounded memory growth. */
+const MAX_LINE_BYTES = 64 * 1024 * 1024;
 /** Drain timeouts in a row after which the agent process is restarted rather than given a new session. */
 const MAX_DRAIN_TIMEOUTS = 2;
 /** How long a SIGTERM'd agent gets before SIGKILL. */
@@ -685,13 +688,45 @@ export class AcpClient {
 		proc.stdin.on("error", (error) => this.log(`stdin error: ${error.message}`));
 		// Always drained, so a chatty agent never blocks on a full stderr pipe.
 		proc.stderr.on("data", (chunk: Buffer) => this.log(`agent stderr: ${chunk.toString().trimEnd()}`));
-		createInterface({ input: proc.stdout }).on("line", (line) => {
+		const maxLineBytes = this.options.maxLineBytes ?? MAX_LINE_BYTES;
+		let pendingChunks: Buffer[] = [];
+		let pendingBytes = 0;
+		const deliverLine = (raw: Buffer): void => {
 			if (this.conn !== conn) return;
+			const trimmed = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
 			try {
-				this.handleLine(conn, line);
+				this.handleLine(conn, trimmed.toString("utf8"));
 			} catch (error) {
 				this.log(`line handler failed: ${String(error)}`);
 			}
+		};
+		proc.stdout.on("data", (chunk: Buffer) => {
+			let start = 0;
+			while (this.conn === conn) {
+				const newline = chunk.indexOf(0x0a, start);
+				const end = newline === -1 ? chunk.length : newline;
+				pendingBytes += end - start;
+				if (pendingBytes > maxLineBytes) {
+					pendingChunks = [];
+					pendingBytes = 0;
+					this.close(conn, new Error(`${agent.name} sent a line exceeding the ${maxLineBytes}-byte limit`));
+					return;
+				}
+				pendingChunks.push(chunk.subarray(start, end));
+				if (newline === -1) return;
+				const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
+				pendingChunks = [];
+				pendingBytes = 0;
+				start = newline + 1;
+				deliverLine(line);
+			}
+		});
+		proc.stdout.on("end", () => {
+			if (this.conn !== conn || pendingBytes === 0) return;
+			const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
+			pendingChunks = [];
+			pendingBytes = 0;
+			deliverLine(line);
 		});
 		proc.on("error", (error: NodeJS.ErrnoException) => {
 			this.close(

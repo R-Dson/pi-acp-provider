@@ -28,3 +28,5 @@ socket.on("error", (error) => {
 });
 socket.on("close", () => process.exit(0));
 process.stdin.on("end", () => socket.end());
+process.stdin.on("error", () => socket.end());
+process.stdout.on("error", () => socket.destroy());

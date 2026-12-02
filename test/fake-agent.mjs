@@ -156,8 +156,9 @@ let lagReport = null;
 let cancelledPermission = null;
 /** The last MCPCALL's tools/call answer and its prompt's session/cancel, reported by a CALLREPORT ECHO. */
 let lastCall = null;
-const sessionParams = new Map();
-const steered = [];
+	const sessionParams = new Map();
+	const sessionMcp = new Map();
+	const steered = [];
 
 /**
  * A tiny MCP client for one ACP McpServer entry: `request` resolves with the JSON-RPC response,
@@ -170,12 +171,16 @@ async function openMcp(server) {
 		const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
 		for (const header of server.headers ?? []) headers[header.name] = header.value;
 		let mcpSession = null;
+		const activeFetches = new Set();
 		const post = async (body) => {
+			const controller = new AbortController();
+			activeFetches.add(controller);
 			try {
 				const response = await fetch(server.url, {
 					method: "POST",
 					headers: mcpSession ? { ...headers, "mcp-session-id": mcpSession } : headers,
 					body: JSON.stringify(body),
+					signal: controller.signal,
 				});
 				mcpSession = response.headers.get("mcp-session-id") ?? mcpSession;
 				if (response.status === 202) return null;
@@ -183,21 +188,32 @@ async function openMcp(server) {
 				return await response.json();
 			} catch (error) {
 				return { error: { message: String(error) } };
+			} finally {
+				activeFetches.delete(controller);
 			}
 		};
 		client = {
+			notifications: [],
 			request: (id, method, params) => post({ jsonrpc: "2.0", id, method, params }),
 			notify: (method, params) => post({ jsonrpc: "2.0", method, params }),
-			close() {},
+			close() {
+				for (const controller of activeFetches) controller.abort();
+				activeFetches.clear();
+			},
 		};
 	} else {
 		const env = { ...process.env };
 		for (const entry of server.env ?? []) env[entry.name] = entry.value;
 		const child = spawn(server.command, server.args, { env, stdio: ["pipe", "pipe", "inherit"] });
 		const waiters = new Map();
+		const notifications = [];
 		let closed = false;
 		createInterface({ input: child.stdout }).on("line", (line) => {
 			const message = JSON.parse(line);
+			if (message.id === undefined && typeof message.method === "string") {
+				notifications.push(message.method);
+				return;
+			}
 			waiters.get(message.id)?.(message);
 			waiters.delete(message.id);
 		});
@@ -211,6 +227,7 @@ async function openMcp(server) {
 		};
 		child.stdin.on("error", () => {});
 		client = {
+			notifications,
 			request: (id, method, params) =>
 				closed
 					? Promise.resolve({ error: { message: "connection closed" } })
@@ -402,6 +419,29 @@ async function handlePrompt(message) {
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(sessionParams.get(sessionId) ?? null) } });
 		return turn.finish("end_turn");
 	}
+	const hugeMatch = /HUGELINE:(\d+)/.exec(text);
+	if (hugeMatch) {
+		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(Number(hugeMatch[1])) } });
+		return turn.finish("end_turn");
+	}
+	if (text.includes("MCPLIST")) {
+		const server = (sessionParams.get(sessionId)?.mcpServers ?? []).find((entry) => entry.name === "pi");
+		if (!server) {
+			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "NO-MCP-SERVER" } });
+			return turn.finish("end_turn");
+		}
+		let entry = sessionMcp.get(sessionId);
+		if (!entry) {
+			entry = { client: await openMcp(server), nextId: 10 };
+			sessionMcp.set(sessionId, entry);
+		}
+		await sleep(20);
+		const list = await entry.client.request(++entry.nextId, "tools/list", {});
+		const names = (list.result?.tools ?? []).map((item) => item.name).join(",");
+		const changed = entry.client.notifications.filter((method) => method === "notifications/tools/list_changed").length;
+		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MCPLIST<<<names=${names};changed=${changed}>>>` } });
+		return turn.finish("end_turn");
+	}
 	const mcpMatch = /MCPCALL:([\w-]+):(\{.*?\})(?:$|\s)/.exec(text);
 	if (mcpMatch) {
 		const [, tool, json] = mcpMatch;
@@ -433,6 +473,14 @@ async function handlePrompt(message) {
 		}
 		const { client, tools, result: pending } = await startMcpCall(server, tool, args);
 		lastCall = { answer: pending.then(callText), cancelSeen: turn.cancelSeen };
+		if (process.env.FAKE_MCP_DROP === "1") {
+			await sleep(50);
+			client.close();
+			const settled = await Promise.race([pending, sleep(300).then(() => ({ error: { message: "still pending" } }))]);
+			update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: "failed" });
+			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MCP-DROPPED CALL<<<${callText(settled)}>>>` } });
+			return turn.finish("end_turn");
+		}
 		if (process.env.FAKE_MCP_CANCEL === "1" || process.env.FAKE_MCP_GIVEUP === "1") {
 			// WHY: long enough for the provider to hand the call to Pi before the agent stops waiting.
 			await sleep(50);

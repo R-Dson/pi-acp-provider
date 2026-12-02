@@ -967,10 +967,13 @@ test("native tools: abort listeners are removed after each attachment ends", asy
 	const controller = new AbortController();
 
 	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "MULTITOOL go" }], timestamp: Date.now() }];
+	const abortListeners = (): number => getEventListeners(controller.signal, "abort").length;
 	for (let step = 0; step < 5; step++) {
 		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), { signal: controller.signal }))).at(-1);
 		assert.ok(last);
-		assert.equal(getEventListeners(controller.signal, "abort").length, 0, `expected 0 abort listeners after step ${step}`);
+		// While Pi runs a mirrored call the turn has no attached message, so one binding keeps it cancellable; it is replaced, never stacked.
+		if (last.type === "done" && last.reason === "toolUse") assert.equal(abortListeners(), 1, `expected one abort listener while step ${step} is mirrored`);
+		else assert.equal(abortListeners(), 0, `expected no abort listener once the turn ended at step ${step}`);
 		if (last.type !== "done" || last.reason !== "toolUse") break;
 		messages.push(last.message);
 		const call = last.message.content.at(-1);
@@ -986,7 +989,7 @@ test("native tools: abort listeners are removed after each attachment ends", asy
 			timestamp: Date.now(),
 		} as Message);
 	}
-	assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+	assert.equal(abortListeners(), 0);
 });
 
 test("native tools: two conversations' mirrored calls get distinct ids and stay with their own turn", async () => {
@@ -1110,4 +1113,26 @@ test("a hook that aborts its request and rejects ends the stream as aborted with
 	} finally {
 		process.off("unhandledRejection", record);
 	}
+});
+
+test("maxLineBytes closes the connection on an oversized stdout line and recovers on the next turn", async () => {
+	const capped = makeProvider(undefined, { maxLineBytes: 2048 });
+	const over = await lastEvent(capped, "HUGELINE:4096");
+	assert.equal(over?.type, "error");
+	if (over?.type === "error") assert.match(over.error.errorMessage ?? "", /exceeding the 2048-byte limit/);
+	assert.equal((await lastEvent(capped, "HUGELINE:200"))?.type, "done");
+
+	const roomier = makeProvider(undefined, { maxLineBytes: 16_384 });
+	assert.equal((await lastEvent(roomier, "HUGELINE:4096"))?.type, "done");
+});
+
+test("unexpected throw inside runTurn ends the stream with an error instead of hanging", async () => {
+	const handle = makeProvider(undefined, {
+		nativeTools: () => {
+			throw new Error("unexpected bug");
+		},
+	});
+	const last = await lastEvent(handle, "ECHO crash");
+	assert.equal(last?.type, "error");
+	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
 });
