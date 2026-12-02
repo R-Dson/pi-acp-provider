@@ -80,6 +80,14 @@
  *   - FAKE_MCP_HTTP=1    advertises HTTP MCP support
  *   - FAKE_SYSPROMPT=1   advertises sessionCapabilities.systemPrompt
  *   - FAKE_STEERING=1    advertises and accepts `_session/steering`
+ *     FAKE_STEERING_RESULT=<json>  answers a steer of a running turn with that result instead,
+ *                   without taking the steer
+ *     FAKE_STEER_GATE=1  on a steer of a running turn, creates FAKE_GATE_DIR/steer-arrived and holds
+ *                   the answer until FAKE_GATE_DIR/steer-release exists
+ *     FAKE_STEER_GATE_REFUSAL=error|<json>  with FAKE_STEER_GATE, does not take the steer and, once
+ *                   released, answers with an RPC error or that result instead
+ *     FAKE_STEER_GATE_TOOL=1  with FAKE_STEER_GATE, first reports its own tool call "g1" in progress
+ *                   and waits 100ms before creating steer-arrived, so the provider has it buffered
  */
 
 import { spawn } from "node:child_process";
@@ -740,7 +748,9 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			}
 			const steerText = (message.params.prompt ?? []).map((block) => block?.text ?? "").join("");
 			const running = activePrompts.get(message.params.sessionId);
-			if (running && !running.finished) {
+			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
+				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
+			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });
 			} else reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });

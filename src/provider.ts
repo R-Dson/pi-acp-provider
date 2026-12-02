@@ -52,6 +52,7 @@ import {
 	autoApprove,
 	autoReject,
 	errorMessage,
+	isRecord,
 	parsePermissionRequest,
 	type AcpAgentInfo,
 	type AcpCommand,
@@ -69,7 +70,7 @@ import {
 	diverged,
 	keepConfirmed,
 	newSyncState,
-	partsIn,
+	partsInSerialized,
 	requestUsers,
 	tailStart,
 	type PromptPart,
@@ -160,6 +161,32 @@ function toMcpResult(message: ToolResultMessage): McpCallResult {
 	if (content.length === 0) content.push({ type: "text", text: message.isError ? "The tool failed." : "Done." });
 	return message.isError ? { content, isError: true } : { content };
 }
+
+/**
+ * A hook's payload as the agent gets it, serialized exactly once, with the value each sent prompt block was
+ * serialized from and the text it produced in that same pass.
+ * WHY: a block serialized twice can read differently (a stateful `toJSON`), so delivery is judged only on the
+ * text that was sent, and a block counts as the prompt's own object only when that very object was serialized.
+ */
+function serializePayload(hooked: unknown): { wire: unknown; prompt: { block: unknown; text: string | undefined }[] } {
+	let root: unknown;
+	let promptArray: unknown;
+	const sources = new Map<number, unknown>();
+	const json = JSON.stringify(hooked, function (this: unknown, key: string, value: unknown) {
+		if (key === "" && root === undefined) root = value;
+		else if (this === root && key === "prompt" && Array.isArray(value)) promptArray = value;
+		// WARN: `value`, never `this[key]`: a getter can answer a second read with another object. A block with a
+		// `toJSON` arrives here as its result, matches none of the prompt's own blocks, and is counted by value.
+		// Only the first visit of an index is the prompt's own: the array is serialized as `prompt` before any
+		// later reference to it (from metadata), whose reads may answer differently.
+		else if (this === promptArray && promptArray !== undefined && !sources.has(Number(key))) sources.set(Number(key), value);
+		return value;
+	});
+	const wire: unknown = JSON.parse(json ?? "null");
+	const sent = isRecord(wire) && Array.isArray(wire.prompt) ? wire.prompt : [];
+	return { wire, prompt: sent.map((block, index) => ({ block: sources.get(index), text: JSON.stringify(block) })) };
+}
+
 
 export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandle {
 	const { log } = options;
@@ -421,7 +448,17 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const defaultPayload = { sessionId, prompt: prompt.blocks };
 			// WHY: a superseded request must end now, not once its hook returns.
 			payload = (await abortable(Promise.resolve(streamOptions?.onPayload?.(defaultPayload, model)), setupSignal)) ?? defaultPayload;
-			sent = partsIn(prompt.parts, payload);
+			const hooked = payload;
+			// WHY: the turn, its routing and its sync state belong to `sessionId`; a payload naming another
+			// session would put this prompt into a conversation that never asked for it.
+			// WARN: checked on the serialized form, which is what reaches the agent: a hook's object can read
+			// one sessionId and serialize another (`toJSON`). Only that checked record is sent.
+			const { wire, prompt: sentPrompt } = serializePayload(hooked);
+			if (!isRecord(wire) || wire.sessionId !== sessionId) {
+				throw new Error(`An onPayload hook changed the ACP sessionId of ${agent.name}'s prompt; the request was not sent.`);
+			}
+			payload = wire;
+			sent = partsInSerialized(prompt.parts, sentPrompt);
 			setupSignal.throwIfAborted();
 			// WHY: checked before the turn is published: while the hook ran, the agent may have restarted
 			// and handed this session id to another conversation's new session.

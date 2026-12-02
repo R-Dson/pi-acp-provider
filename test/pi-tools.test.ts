@@ -626,6 +626,21 @@ test("steering reaches the running turn with _session/steering before the tool r
 	assert.match(last, /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>/);
 });
 
+for (const [label, result] of [
+	["null", "null"],
+	["an unknown shape", '{"status":"ok"}'],
+] as const) {
+	test(`a steering answer of ${label} is not taken as delivered, so the steer rides on the Pi tool result`, async () => {
+		const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: result } })]);
+		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const first = await step(handle, messages);
+		messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+		const last = textOf(await step(handle, messages));
+		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
+		assert.doesNotMatch(last, /STEERED/);
+	});
+}
+
 test("without steering support, a steer rides on the Pi tool result", async () => {
 	const handle = makeProvider([agent()]);
 	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
@@ -931,6 +946,76 @@ async function identicalSteerAndUser(handle: AcpProviderHandle): Promise<Message
 function withoutFirstSame(prompt: Payload["prompt"]): Payload["prompt"] {
 	const first = prompt.findIndex((block) => block.text === "ECHO same");
 	return prompt.filter((block, index) => index !== first && !/^Delivered late/.test(block.text ?? ""));
+}
+
+test("a steer the hook's payload drops only when serialized, keeping the sessionId, stays pending", async () => {
+	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
+	const messages = await queueSteer(handle, "MAXTOKENS work");
+	const ended = await step(handle, messages);
+	assert.equal(ended.stopReason, "length");
+	messages.push(ended, user("ECHO next"));
+	const hidden = await capture(handle, messages, undefined, (payload) => ({
+		...payload,
+		toJSON: () => ({ sessionId: payload.sessionId, prompt: payload.prompt.filter((block) => !/^(STEER-LATE|Delivered late)/.test(block.text ?? "")) }),
+	}));
+	assert.equal(hidden.message.stopReason, "stop");
+	assert.doesNotMatch(textOf(hidden.message), /STEER-LATE/, "the agent never got the steer");
+	messages.push(hidden.message, user("ECHO again"));
+	const next = await capture(handle, messages);
+	assert.match(next.prompt, /^Delivered late: [^\n]*\nSTEER-LATE\nECHO again$/, "the steer is sent again");
+});
+
+test("a steer whose block a stateful serializer rewrites only on the wire stays pending", async () => {
+	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
+	const messages = await queueSteer(handle, "MAXTOKENS work");
+	const ended = await step(handle, messages);
+	assert.equal(ended.stopReason, "length");
+	messages.push(ended, user("ECHO next"));
+	let serialized = 0;
+	const rewritten = await capture(handle, messages, undefined, (payload) => {
+		const steer = payload.prompt.find((block) => block.text === "STEER-LATE");
+		assert.ok(steer);
+		// WHY: rewrites the first two serializations only, so any check that serializes the block again sees the original.
+		Object.defineProperty(steer, "toJSON", {
+			value: () => (++serialized <= 2 ? { type: "text", text: "REWRITTEN" } : { type: "text", text: "STEER-LATE" }),
+		});
+	});
+	assert.equal(rewritten.message.stopReason, "stop");
+	assert.match(textOf(rewritten.message), /REWRITTEN/, "the agent got the rewrite");
+	assert.doesNotMatch(textOf(rewritten.message), /STEER-LATE/);
+	messages.push(rewritten.message, user("ECHO again"));
+	const next = await capture(handle, messages);
+	assert.match(next.prompt, /^Delivered late: [^\n]*\nSTEER-LATE\nECHO again$/, "the steer is sent again");
+});
+
+for (const [label, laterReference] of [
+	["", false],
+	[", also referenced later from metadata,", true],
+] as const) {
+	test(`a prompt slot${label} whose getter answers a later read with an identical user block credits the steer that was sent`, async () => {
+		const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
+		const messages = await identicalSteerAndUser(handle);
+		let reads = 0;
+		const onPayload = (payload: unknown) => {
+			const { prompt } = payload as Payload;
+			const same = prompt.filter((block) => block.text === "ECHO same");
+			const [steerText, userText] = same;
+			const image = prompt.find((block) => block.type === "image");
+			assert.ok(steerText && userText && userText !== steerText && image);
+			// WHY: the first read (the one serialized as the prompt) gives the steer's text block; any later read,
+			// such as the metadata's reference to the same array, gives the user's.
+			const swapped: Payload["prompt"] = [prompt[0]!];
+			Object.defineProperty(swapped, 1, { get: () => (++reads === 1 ? steerText : userText), enumerable: true, configurable: true });
+			swapped.push(image);
+			return { ...(payload as Payload), prompt: swapped, ...(laterReference ? { _meta: { prompt: swapped } } : {}) };
+		};
+		const sent = await step(handle, messages, undefined, { onPayload });
+		assert.equal(sent.stopReason, "stop");
+		if (laterReference) assert.equal(reads, 2, "the slot was read once for the prompt and once for the metadata");
+		messages.push(sent, user("ECHO again"));
+		const next = await capture(handle, messages);
+		assert.match(next.prompt, /^Delivered late: [^\n]*\nECHO same\nECHO again$/, "the steer was delivered and only the user is sent again");
+	});
 }
 
 test("a hook that keeps one of two identical blocks leaves the removed steer pending", async () => {

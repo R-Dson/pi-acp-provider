@@ -496,7 +496,11 @@ export function parsePromptUsage(result: unknown): AcpUsage | undefined {
 	};
 }
 
-/** `_session/steering` result: whether the message joined the running turn. */
+/**
+ * `_session/steering` result: whether the message joined the running turn.
+ * WHY: only an explicit `steered` counts; any other answer takes the fallback, since a steer wrongly
+ * counted as delivered is lost while one sent again is merely repeated.
+ */
 export function parseSteerOutcome(result: unknown): "steered" | "promptRequired" {
-	return isRecord(result) && result.outcome === "promptRequired" ? "promptRequired" : "steered";
+	return isRecord(result) && result.outcome === "steered" ? "steered" : "promptRequired";
 }

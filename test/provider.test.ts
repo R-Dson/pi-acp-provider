@@ -1136,3 +1136,53 @@ test("unexpected throw inside runTurn ends the stream with an error instead of h
 	assert.equal(last?.type, "error");
 	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
 });
+for (const [label, hook] of [
+	[
+		"whose payload serializes another session",
+		(payload: unknown) => {
+			const visible = payload as { sessionId: string; prompt: unknown };
+			return { ...visible, toJSON: () => ({ sessionId: "sess-1", prompt: visible.prompt }) };
+		},
+	],
+	["that returns the payload as a JSON string", (payload: unknown) => JSON.stringify({ ...(payload as object), sessionId: "sess-1" })],
+	["that returns an array", (payload: unknown) => [{ ...(payload as object), sessionId: "sess-1" }]],
+] as const) {
+	test(`an onPayload hook ${label} fails the request without sending it`, async () => {
+		const handle = makeProvider();
+		const model = firstModel(handle);
+		const history: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
+		const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(own?.type === "done");
+		assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
+		const hijack = (await collect(handle.provider.streamSimple(model, userContext("ECHO hijack"), { sessionId: "conv-b", onPayload: hook }))).at(-1);
+		assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
+		assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
+		history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
+		const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(after?.type === "done");
+		assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+	});
+}
+
+test("an onPayload hook that names another session fails the request without sending it there", async () => {
+	const handle = makeProvider();
+	const model = firstModel(handle);
+	const history: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
+	const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+	assert.ok(own?.type === "done");
+	assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
+	const hijack = (
+		await collect(
+			handle.provider.streamSimple(model, userContext("ECHO hijack"), {
+				sessionId: "conv-b",
+				onPayload: (payload) => ({ ...(payload as object), sessionId: "sess-1" }),
+			}),
+		)
+	).at(-1);
+	assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
+	assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
+	history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
+	const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+	assert.ok(after?.type === "done");
+	assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+});
