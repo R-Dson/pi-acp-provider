@@ -767,6 +767,71 @@ test("stored models passed at creation are listed before any refresh", async () 
 	);
 });
 
+test("a refresh does not adopt a stored model missing a field Pi reads", async () => {
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })]);
+	const valid = { ...firstModel(handle), id: "fake/kept", name: "Kept" };
+	const { input: _input, ...noInput } = { ...valid, id: "fake/noinput", name: "No input" };
+	const published = await refreshOffline(handle, [firstModel(handle), valid, noInput as Model<Api>]);
+	assert.deepEqual(published.map((model) => model.id), ["fake", "fake/kept"]);
+	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake", "fake/kept"]);
+	assert.ok(handle.provider.getModels().every((model) => Array.isArray(model.input)));
+});
+
+test("a refresh whose publication Pi rejects changes nothing, so a newer refresh persists the newer catalogue", async () => {
+	const base = { ...makeProvider([fakeAgent({ command: "/nonexistent/agent" })]).provider.getModels()[0]! };
+	const at = (id: string, contextWindow = 128_000): Model<Api> => ({ ...base, id, name: id, contextWindow });
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], { storedModels: [at("fake"), at("fake/startup", 50_000)] });
+	const refresh = (models: Model<Api>[], accept: boolean) => {
+		let persisted: readonly Model<Api>[] = [];
+		return handle.provider
+			.refreshModels?.({
+				allowNetwork: false,
+				signal: new AbortController().signal,
+				stored: { models, checkedAt: 0 },
+				publish: async ({ persist, update }) => {
+					persisted = (persist?.models ?? []) as Model<Api>[];
+					if (accept) update?.();
+					return accept;
+				},
+			})
+			.then(() => persisted) ?? Promise.resolve(persisted);
+	};
+	await refresh([at("fake"), at("fake/old")], false);
+	assert.deepEqual(
+		handle.provider.getModels().map((model) => [model.id, model.contextWindow]),
+		[["fake", 128_000], ["fake/startup", 50_000]],
+		"the rejected refresh left the catalogue as it was",
+	);
+	const persisted = await refresh([at("fake"), at("fake/new")], true);
+	assert.deepEqual(persisted.map((model) => model.id), ["fake", "fake/new"]);
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [["fake", 128_000], ["fake/new", 128_000]]);
+});
+
+test("a window a turn reports while discovery runs is the one persisted and listed", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_HOLD_SESSION_N: "2" } })]);
+	assert.ok((await lastEvent(handle, "hi"))?.type === "done", "a turn opens the conversation's session first");
+	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: 50_000 }));
+	let persisted: readonly Model<Api>[] = [];
+	const refresh = handle.provider.refreshModels?.({
+		allowNetwork: true,
+		signal: new AbortController().signal,
+		stored: { models: stored, checkedAt: 0 },
+		publish: async ({ persist, update }) => {
+			persisted = (persist?.models ?? []) as Model<Api>[];
+			update?.();
+			return true;
+		},
+	});
+	await until(() => existsSync(join(gateDir, "session-new-held")), "discovery's session/new");
+	assert.ok((await lastEvent(handle, "USAGE please"))?.type === "done", "the turn reports a 200000 window");
+	writeFileSync(join(gateDir, "session-new-release"), "");
+	await refresh;
+	assert.deepEqual(persisted.map((entry) => [entry.id, entry.contextWindow]), [["fake", 200_000]]);
+	assert.deepEqual(handle.provider.getModels().map((entry) => [entry.id, entry.contextWindow]), [["fake", 200_000]]);
+});
+
 test("agents without model support list only their default model after discovery", async () => {
 	const handle = makeProvider();
 	await handle.provider.refreshModels?.(storeContext().context);

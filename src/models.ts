@@ -8,7 +8,7 @@ import type {
 	ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance } from "./acp-client.ts";
-import { errorMessage, type AcpSelect, type AcpSessionConfig } from "./acp.ts";
+import { errorMessage, isRecord, type AcpSelect, type AcpSessionConfig } from "./acp.ts";
 import type { AcpAgentConfig, AcpProviderConfig } from "./config.ts";
 
 export const ACP_PROVIDER_ID = "acp";
@@ -106,6 +106,21 @@ export function resolveModelChoice(select: AcpSelect, modelId: string): string |
 	return matches.length === 1 ? matches[0]?.value : undefined;
 }
 
+/**
+ * Whether a persisted record has every field Pi reads from a registered model, as this provider writes them.
+ * WHY: Pi reads these before any refresh can fix the list, so a record missing one is skipped.
+ */
+export function isStoredModel(model: unknown): model is Model<Api> {
+	if (!isRecord(model)) return false;
+	const strings = ["id", "name", "api", "baseUrl"].every((key) => typeof model[key] === "string");
+	const numbers = ["contextWindow", "maxTokens"].every((key) => typeof model[key] === "number" && Number.isFinite(model[key]));
+	const cost = model.cost;
+	const costs = isRecord(cost) && ["input", "output", "cacheRead", "cacheWrite"].every((key) => typeof cost[key] === "number");
+	const input = Array.isArray(model.input) && model.input.every((kind) => kind === "text" || kind === "image");
+	const levels = model.thinkingLevelMap === undefined || isRecord(model.thinkingLevelMap);
+	return strings && numbers && costs && input && levels && model.provider === ACP_PROVIDER_ID && typeof model.reasoning === "boolean";
+}
+
 /** Context windows by Pi model id; `seeded` holds those still only from the startup catalogue, not reported since. */
 class ReportedWindows extends Map<string, number> {
 	readonly seeded = new Set<string>();
@@ -138,52 +153,84 @@ export function createModelCatalog(
 	 */
 	const provisional = new Set<string>();
 
-	/** Adopts persisted models for agents not yet discovered in this process (or only from the startup copy). */
-	function restore(storedModels: readonly Model<Api>[], startup = false): void {
-		if (!startup) {
-			// Windows a turn reported since startup are not in `seeded`, so they stay.
+	/**
+	 * A refresh's changes to the catalogue, applied only once Pi accepts its publication.
+	 * WHY: Pi can reject a superseded refresh's publication; had that refresh already consumed the startup
+	 * catalogue's provisional state, a newer one would treat its stale lists as established and persist them.
+	 */
+	interface CatalogueStage {
+		discovered: Map<string, Model<Api>[]>;
+		provisional: Set<string>;
+		/** Whether the windows still only from the startup catalogue are dropped. */
+		dropSeeded: boolean;
+		/** Persisted windows to adopt for models no turn has reported. */
+		windows: Map<string, number>;
+	}
+	const newStage = (): CatalogueStage => ({ discovered: new Map(discovered), provisional: new Set(provisional), dropSeeded: false, windows: new Map() });
+	/** WHY: a window a turn reported, even while the refresh ran, is newer than any persisted one. */
+	const stagedWindow = (stage: CatalogueStage, id: string): number | undefined =>
+		(stage.dropSeeded && reportedWindows.seeded.has(id) ? undefined : reportedWindows.get(id)) ?? stage.windows.get(id);
+	function install(stage: CatalogueStage): void {
+		if (stage.dropSeeded) {
 			for (const id of reportedWindows.seeded) reportedWindows.delete(id);
 			reportedWindows.seeded.clear();
 		}
+		for (const [id, window] of stage.windows) if (!reportedWindows.has(id)) reportedWindows.set(id, window);
+		discovered.clear();
+		for (const [owner, list] of stage.discovered) discovered.set(owner, list);
+		provisional.clear();
+		for (const owner of stage.provisional) provisional.add(owner);
+	}
+
+	/** Stages persisted models for agents not yet discovered in this process (or only from the startup copy). */
+	function restore(storedModels: readonly unknown[], stage: CatalogueStage, startup = false): void {
+		// Windows a turn reported since startup are not in `seeded`, so they stay.
+		if (!startup) stage.dropSeeded = true;
 		const restored = new Map<string, Model<Api>[]>();
 		for (const model of storedModels) {
+			// WHY: Pi lists these records as they are, so one missing a field Pi reads (`input`) would crash listing.
+			if (!isStoredModel(model)) continue;
 			const owner = parseModelId(model.id, agents)?.agent.id;
 			if (!owner) continue;
-			const stored: unknown = "contextWindow" in model ? model.contextWindow : undefined;
+			const stored: unknown = model.contextWindow;
 			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
 			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
 			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
-			if (window !== DEFAULT_CONTEXT_WINDOW && !reportedWindows.has(model.id)) {
+			if (window !== DEFAULT_CONTEXT_WINDOW && stagedWindow(stage, model.id) === undefined) {
 				if (startup) reportedWindows.seed(model.id, window);
-				else reportedWindows.set(model.id, window);
+				else stage.windows.set(model.id, window);
 			}
-			if (discovered.has(owner) && !(!startup && provisional.has(owner))) continue;
+			if (stage.discovered.has(owner) && !(!startup && stage.provisional.has(owner))) continue;
 			const list = restored.get(owner) ?? [];
 			list.push({ ...model, contextWindow: window });
 			restored.set(owner, list);
 		}
 		for (const [owner, list] of restored) {
-			discovered.set(owner, list);
-			if (startup) provisional.add(owner);
-			else provisional.delete(owner);
+			stage.discovered.set(owner, list);
+			if (startup) stage.provisional.add(owner);
+			else stage.provisional.delete(owner);
 		}
 		if (startup) return;
 		// Agents the newer catalogue no longer lists fall back to their default model until discovered.
-		for (const owner of provisional) discovered.delete(owner);
-		provisional.clear();
+		for (const owner of stage.provisional) stage.discovered.delete(owner);
+		stage.provisional.clear();
 	}
-	if (options.storedModels) restore(options.storedModels, true);
+	if (options.storedModels) {
+		const startup = newStage();
+		restore(options.storedModels, startup, true);
+		install(startup);
+	}
 	// WARN: Pi reads `contextWindow` from the selected model and replaces that only on model selection or
 	// provider registration, so a reported size takes effect when the catalogue is next published, not mid-session.
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
-	const buildModels = () =>
+	const buildModels = (stage: CatalogueStage) =>
 		options.config.agents.flatMap((agent) =>
-			(discovered.get(agent.id) ?? agentModels(agent, undefined, new Map(), undefined)).map((model) => {
-				const reported = reportedWindows.get(model.id);
+			(stage.discovered.get(agent.id) ?? agentModels(agent, undefined, new Map(), undefined)).map((model) => {
+				const reported = stagedWindow(stage, model.id);
 				return reported === undefined || reported === model.contextWindow ? model : { ...model, contextWindow: reported };
 			}),
 		);
-	let models = buildModels();
+	let models = buildModels(newStage());
 
 	/** Switches the session to the chosen model and Pi's thinking level, when the agent supports them. */
 	async function applySettings(
@@ -224,7 +271,7 @@ export function createModelCatalog(
 	}
 
 	/** Lists one agent's models from its own discovery session, without interactive sign-in. */
-	async function discoverAgent(agent: AcpAgentConfig, signal: AbortSignal): Promise<void> {
+	async function discoverAgent(agent: AcpAgentConfig, signal: AbortSignal, stage: CatalogueStage): Promise<void> {
 		const acp = getClient(agent);
 		const sessionId = await acp.ensureSession({ signal, authenticate: false, conversation: DISCOVERY_CONVERSATION });
 		const config = acp.sessionConfig(sessionId);
@@ -267,24 +314,32 @@ export function createModelCatalog(
 		}
 		// WHY: when the initial model could not be read, the session's other model says nothing about it.
 		const initialThought = initial === undefined || initial === startModel ? startThought : perModel.get(initial);
-		discovered.set(agent.id, agentModels(agent, config, perModel, initialThought));
-		provisional.delete(agent.id);
+		stage.discovered.set(agent.id, agentModels(agent, config, perModel, initialThought));
+		stage.provisional.delete(agent.id);
 	}
 
 	/** Restores the persisted catalog, then rediscovers every agent; failed agents keep their old list. */
 	const refreshModels = async (context: RefreshModelsContext): Promise<void> => {
-		restore((context.stored?.models ?? []) as Model<Api>[]);
+		const stage = newStage();
+		restore(context.stored?.models ?? [], stage);
 		if (context.allowNetwork) {
 			await Promise.all(
 				options.config.agents.map((agent) =>
-					discoverAgent(agent, context.signal).catch((error: unknown) =>
+					discoverAgent(agent, context.signal, stage).catch((error: unknown) =>
 						log?.(`${agent.id}: model discovery failed: ${errorMessage(error)}`),
 					),
 				),
 			);
 		}
-		const next = buildModels();
-		await context.publish({ persist: { models: next, checkedAt: Date.now() }, update: () => (models = next) });
+		const next = buildModels(stage);
+		await context.publish({
+			persist: { models: next, checkedAt: Date.now() },
+			// WARN: the catalogue Pi lists must be the one it persisted, so `next` is installed as built.
+			update: () => {
+				install(stage);
+				models = next;
+			},
+		});
 	};
 
 	return { reportedWindows, getModels: () => models, refreshModels, applySettings };

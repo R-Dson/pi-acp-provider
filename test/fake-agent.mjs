@@ -110,6 +110,8 @@
  *   - FAKE_FAIL_SESSION_N=<n>  the nth session/new of this process fails with an internal error;
  *                   with FAKE_FAIL_SESSION_GATE=1 it first creates FAKE_GATE_DIR/session-new-failing,
  *                   then fails once FAKE_GATE_DIR/fail-session exists
+ *   - FAKE_HOLD_SESSION_N=<n>  the nth session/new of this process creates FAKE_GATE_DIR/session-new-held
+ *                   and is answered once FAKE_GATE_DIR/session-new-release exists
  *   - FAKE_FAIL_PROMPT_N=<n>[,<n>...]  the nth session/prompt of this process (counting every
  *                   prompt, on any session) gets a one-shot internal RPC error instead of running
  *   - FAKE_ORPHAN=<file>  at start, spawns a child in the agent's process group that ignores
@@ -840,16 +842,23 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				} else replyError(id, -32603, "fake session/new failure");
 			}
 			else {
-				const sessionId = `sess-${++sessionCounter}`;
-				sessionParams.set(sessionId, message.params);
-				reply(message.id, { sessionId, ...sessionExtras(settingsOf(sessionId)) });
-				update(sessionId, {
-					sessionUpdate: "available_commands_update",
-					availableCommands: [
-						{ name: "context", description: "Show context usage" },
-						{ name: "session", description: "Session tools", input: { hint: "info | rename" } },
-					],
-				});
+				const { id, params } = message;
+				const open = () => {
+					const sessionId = `sess-${++sessionCounter}`;
+					sessionParams.set(sessionId, params);
+					reply(id, { sessionId, ...sessionExtras(settingsOf(sessionId)) });
+					update(sessionId, {
+						sessionUpdate: "available_commands_update",
+						availableCommands: [
+							{ name: "context", description: "Show context usage" },
+							{ name: "session", description: "Session tools", input: { hint: "info | rename" } },
+						],
+					});
+				};
+				if (sessionNewCounter === Number(process.env.FAKE_HOLD_SESSION_N)) {
+					writeFileSync(`${process.env.FAKE_GATE_DIR}/session-new-held`, "");
+					void gate("session-new-release").then(open);
+				} else open();
 			}
 			break;
 		case "session/set_config_option": {

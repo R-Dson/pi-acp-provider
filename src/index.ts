@@ -12,6 +12,7 @@ import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { autoReject, isRecord } from "./acp.ts";
+import { isStoredModel } from "./models.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
 import { ACP_PROVIDER_ID, createAcpProvider, type PermissionPolicy } from "./provider.ts";
@@ -38,6 +39,9 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
  * WHY: Pi hands this catalogue over only through a model refresh, and at startup an unawaited
  * registration refresh can supersede the awaited one, so print mode, `--list-models` and routers
  * resolving models would otherwise see just the default `acp/<agent id>` models.
+ * WARN: the extension reads the CLI's default store in the agent directory, since Pi does not tell
+ * extensions which store its runtime uses. An SDK runtime with a custom `modelsStorePath` or an in-memory
+ * store lists this catalogue until its first refresh, which replaces it wholly with that store's entries.
  */
 export function loadStoredModels(path: string): Model<Api>[] | undefined {
 	let json: unknown;
@@ -49,18 +53,6 @@ export function loadStoredModels(path: string): Model<Api>[] | undefined {
 	const entry = isRecord(json) ? json[ACP_PROVIDER_ID] : undefined;
 	if (!isRecord(entry) || !Array.isArray(entry.models)) return undefined;
 	return entry.models.filter(isStoredModel);
-}
-
-/** WHY: Pi reads these fields of a registered model before any refresh can fix the list, so an entry missing one is skipped. */
-function isStoredModel(model: unknown): model is Model<Api> {
-	if (!isRecord(model)) return false;
-	const strings = ["id", "name", "api", "baseUrl"].every((key) => typeof model[key] === "string");
-	const numbers = ["contextWindow", "maxTokens"].every((key) => typeof model[key] === "number" && Number.isFinite(model[key]));
-	const cost = model.cost;
-	const costs = isRecord(cost) && ["input", "output", "cacheRead", "cacheWrite"].every((key) => typeof cost[key] === "number");
-	const input = Array.isArray(model.input) && model.input.every((kind) => kind === "text" || kind === "image");
-	const levels = model.thinkingLevelMap === undefined || isRecord(model.thinkingLevelMap);
-	return strings && numbers && costs && input && levels && model.provider === ACP_PROVIDER_ID && typeof model.reasoning === "boolean";
 }
 
 export default function acpExtension(pi: ExtensionAPI): void {
