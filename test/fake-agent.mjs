@@ -10,6 +10,12 @@
  *   - "MAXTOKENS"   finishes with stopReason "max_tokens"
  *   - "REFUSAL"     finishes with stopReason "refusal"
  *   - "ONESHOT"     first reports a tool call that is already completed
+ *   - "DIFF"        first reports an edit tool call with a diff
+ *   - "MULTITOOL"   runs three sequential tool calls in one turn
+ *   - "OVERLAPTOOLS" runs two overlapping tool calls that finish out of order
+ *   - "UNFINALIZED" announces a tool call and finishes the turn without finalizing it
+ *   - "FAILBETWEEN" completes a first tool call then fails the turn with an RPC error
+ *   - "ENRICH"      sends a sparse second tool call, then enriches its metadata while the first runs
  *   - FAKE_SPLIT=1  writes stdout in small split chunks (line-buffer test)
  *   - FAKE_MODELS=config  session/new returns configOptions (model + thought_level)
  *     FAKE_MODELS=legacy  session/new returns the legacy `models` field
@@ -151,6 +157,81 @@ async function handlePrompt(message) {
 			content: [{ type: "content", content: { type: "text", text: "2 notes" } }],
 		});
 	}
+		if (text.includes("DIFF")) {
+			steps.unshift(
+				{ sessionUpdate: "tool_call", toolCallId: "e1", title: "Edit notes.txt", kind: "edit", status: "in_progress", locations: [{ path: "/tmp/notes.txt", line: 2 }] },
+				{
+					sessionUpdate: "tool_call_update",
+					toolCallId: "e1",
+					status: "completed",
+					content: [{ type: "diff", path: "/tmp/notes.txt", oldText: "one\ntwo\n", newText: "one\nTWO\n" }],
+				},
+			);
+		}
+		if (text.includes("MULTITOOL")) {
+			steps.length = 0;
+			steps.push(
+				{ sessionUpdate: "tool_call", toolCallId: "m1", title: "step one", kind: "read", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "m1", status: "completed", content: [{ type: "content", content: { type: "text", text: "first done" } }] },
+				{ sessionUpdate: "tool_call", toolCallId: "m2", title: "step two", kind: "search", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "m2", status: "completed", content: [{ type: "content", content: { type: "text", text: "second done" } }] },
+				{ sessionUpdate: "tool_call", toolCallId: "m3", title: "step three", kind: "execute", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "m3", status: "completed", content: [{ type: "content", content: { type: "text", text: "third done" } }] },
+				{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All three complete." } },
+			);
+		}
+		if (text.includes("OVERLAPTOOLS")) {
+			steps.length = 0;
+			steps.push(
+				{ sessionUpdate: "tool_call", toolCallId: "ov1", title: "outer scan", kind: "search", status: "in_progress" },
+				{ sessionUpdate: "tool_call", toolCallId: "ov2", title: "inner read", kind: "read", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "ov2", status: "completed", content: [{ type: "content", content: { type: "text", text: "inner output" } }] },
+				{ sessionUpdate: "tool_call_update", toolCallId: "ov1", status: "completed", content: [{ type: "content", content: { type: "text", text: "outer output" } }] },
+				{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Overlapped complete." } },
+			);
+		}
+		if (text.includes("UNFINALIZED")) {
+			steps.length = 0;
+			steps.push(
+				{ sessionUpdate: "tool_call", toolCallId: "u1", title: "lingering job", kind: "execute", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "u1", status: "in_progress", content: [{ type: "content", content: { type: "text", text: "partial progress" } }] },
+				{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done anyway." } },
+			);
+		}
+		if (text.includes("FAILBETWEEN")) {
+			steps.length = 0;
+			steps.push(
+				{ sessionUpdate: "tool_call", toolCallId: "f1", title: "first step", kind: "read", status: "in_progress" },
+				{ sessionUpdate: "tool_call_update", toolCallId: "f1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok before failure" } }] },
+			);
+			for (const step of steps) {
+				if (turn.finished) return;
+				update(sessionId, step);
+				await sleep(stepDelay);
+			}
+			if (turn.finished) return;
+			turn.finished = true;
+			return replyError(message.id, -32603, "failed between tools");
+		}
+		if (text.includes("ENRICH")) {
+			steps.length = 0;
+			steps.push(
+				{ sessionUpdate: "tool_call", toolCallId: "en1", title: "first tool", kind: "read", status: "in_progress" },
+				{ sessionUpdate: "tool_call", toolCallId: "en2", title: "pending tool", status: "pending" },
+				{
+					sessionUpdate: "tool_call_update",
+					toolCallId: "en2",
+					title: "enriched edit",
+					kind: "edit",
+					locations: [{ path: "/tmp/enriched.ts", line: 12 }],
+					rawInput: { path: "/tmp/enriched.ts" },
+					status: "in_progress",
+				},
+				{ sessionUpdate: "tool_call_update", toolCallId: "en1", status: "completed", content: [{ type: "content", content: { type: "text", text: "one" } }] },
+				{ sessionUpdate: "tool_call_update", toolCallId: "en2", status: "completed", content: [{ type: "content", content: { type: "text", text: "two" } }] },
+				{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Enriched complete." } },
+			);
+		}
 	for (const step of steps) {
 		if (turn.finished) return;
 		update(sessionId, step);

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { fileURLToPath } from "node:url";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type {
@@ -12,6 +13,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
+import { toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -36,7 +38,7 @@ function makeProvider(
 	agents: AcpAgentConfig[] = [fakeAgent()],
 	extra: Omit<AcpProviderOptions, "config"> = {},
 ): AcpProviderHandle {
-	const handle = createAcpProvider({ config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false }, ...extra });
+	const handle = createAcpProvider({ config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: false }, ...extra });
 	handles.push(handle);
 	return handle;
 }
@@ -404,4 +406,287 @@ test("an agent slash command sent as the prompt returns the agent's output", asy
 	assert.ok(last?.type === "done");
 	assert.equal(messageText(last.message), "context: 42%");
 	assert.deepEqual((await handle.commands("fake")).map((command) => command.name), ["context", "session"]);
+});
+
+/** Plays Pi's agent loop: answers each mirrored tool call and calls the provider again until the turn ends. */
+async function nativeTurn(handle: AcpProviderHandle, text: string) {
+	const model = firstModel(handle);
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+	const finals: AssistantMessageEvent[] = [];
+	const results: { args: unknown; details: AcpToolDetails; isError: boolean }[] = [];
+	for (let step = 0; step < 10; step++) {
+		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), {}))).at(-1);
+		assert.ok(last);
+		finals.push(last);
+		if (last.type !== "done" || last.reason !== "toolUse") return { finals, results };
+		messages.push(last.message);
+		for (const block of last.message.content) {
+			if (block.type !== "toolCall") continue;
+			const result = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
+			results.push({ args: block.arguments, details: result.details, isError: result.isError === true });
+			messages.push({
+				role: "toolResult",
+				toolCallId: block.id,
+				toolName: block.name,
+				content: result.content,
+				details: result.details,
+				isError: result.isError === true,
+				timestamp: Date.now(),
+			} as Message);
+		}
+	}
+	assert.fail("the turn did not end");
+}
+
+test("native tools: a tool call ends the message and the turn continues after its result", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "hello");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "stop"],
+	);
+	const first = finals[0];
+	assert.ok(first?.type === "done");
+	assert.ok(first.message.content.some((block) => block.type === "thinking"));
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	assert.equal(call.name, "acp_tool");
+	assert.deepEqual(call.arguments, { agent: "fake", title: "grep for secrets", kind: "search" });
+	assert.equal(results[0]?.details.status, "completed");
+	assert.equal(results[0]?.details.output, "3 matches\nsecond line");
+	const last = finals[1];
+	assert.ok(last?.type === "done");
+	assert.doesNotMatch(messageText(last.message), /Executing/);
+	assert.match(messageText(last.message), /^Hello world #\d+$/);
+});
+
+test("native tools: each new tool call gets its own message", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "ONESHOT go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "toolUse", "stop"],
+	);
+	assert.deepEqual(
+		results.map((result) => (result.args as { title: string }).title),
+		["read notes", "grep for secrets"],
+	);
+});
+
+test("native tools: an edit returns a display diff", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { results } = await nativeTurn(handle, "DIFF go");
+	const edit = results[0];
+	assert.ok(edit);
+	assert.deepEqual((edit.args as { locations: unknown }).locations, [{ path: "/tmp/notes.txt", line: 2 }]);
+	assert.equal(edit.details.diffs[0]?.path, "/tmp/notes.txt");
+	assert.match(edit.details.diffs[0]?.diff ?? "", /-.*two/);
+	assert.match(edit.details.diffs[0]?.diff ?? "", /\+.*TWO/);
+});
+
+test("native tools: aborting while Pi waits on a mirrored call aborts the turn", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const model = firstModel(handle);
+	const first = (await collect(handle.provider.streamSimple(model, userContext("SLOW go"), {}))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	const controller = new AbortController();
+	const waiting = handle.awaitTool(call.id, controller.signal, () => {});
+	controller.abort();
+	await assert.rejects(waiting, /aborted/);
+	assert.equal((await nativeTurn(handle, "after tool abort")).finals.at(-1)?.type, "done");
+});
+
+test("native tools: multiple sequential tool calls in one ACP turn", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "MULTITOOL go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "toolUse", "toolUse", "stop"],
+	);
+	assert.deepEqual(
+		results.map((result) => [(result.args as { title: string }).title, result.details.output]),
+		[
+			["step one", "first done"],
+			["step two", "second done"],
+			["step three", "third done"],
+		],
+	);
+	const last = finals.at(-1);
+	assert.ok(last?.type === "done");
+	assert.equal(messageText(last.message), "All three complete.");
+});
+
+test("native tools: multiple tool calls with overlapping execution", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "OVERLAPTOOLS go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "toolUse", "stop"],
+	);
+	assert.deepEqual(
+		results.map((result) => [(result.args as { title: string }).title, result.details.output]),
+		[
+			["outer scan", "outer output"],
+			["inner read", "inner output"],
+		],
+	);
+	const last = finals.at(-1);
+	assert.ok(last?.type === "done");
+	assert.equal(messageText(last.message), "Overlapped complete.");
+});
+
+test("native tools: cancellation while waiting for a permission response", async () => {
+	const controller = new AbortController();
+	let policySignal: AbortSignal | undefined;
+	const handle = makeProvider([fakeAgent()], {
+		nativeTools: () => true,
+		permissionPolicy: (_request, { signal }) => {
+			policySignal = signal;
+			controller.abort();
+			return new Promise((resolve) =>
+				signal?.addEventListener("abort", () => resolve({ outcome: "cancelled" }), { once: true }),
+			);
+		},
+	});
+	const events = await collect(
+		handle.provider.streamSimple(firstModel(handle), userContext("PERMISSION native abort"), { signal: controller.signal }),
+	);
+	const last = events.at(-1);
+	assert.equal(last?.type, "error");
+	if (last?.type === "error") assert.equal(last.reason, "aborted");
+	assert.ok(policySignal?.aborted);
+	const next = await nativeTurn(handle, "after permission abort");
+	assert.equal(next.finals.at(-1)?.type, "done");
+});
+
+test("native tools: ACP completion while a mirror tool is still waiting", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "UNFINALIZED SLOW go");
+	assert.deepEqual(
+		finals.map((event) => (event.type === "done" ? event.reason : event.type)),
+		["toolUse", "stop"],
+	);
+	assert.equal(results[0]?.details.status, "in_progress");
+	assert.equal(results[0]?.details.output, "partial progress");
+	const last = finals.at(-1);
+	assert.ok(last?.type === "done");
+	assert.equal(messageText(last.message), "Done anyway.");
+});
+
+test("native tools: a new user prompt waits for a settling previous turn", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const model = firstModel(handle);
+	const first = (await collect(handle.provider.streamSimple(model, userContext("SLOW first"), {}))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	// Start a brand-new user prompt immediately while the previous turn is still active and settling.
+	const second = await nativeTurn(handle, "second turn");
+	const last = second.finals.at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop");
+	assert.match(messageText(last.message), /Hello world #\d+/);
+});
+
+test("native tools: agent failure between tool calls surfaces cleanly and next turn recovers", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "FAILBETWEEN SLOW go");
+	assert.equal(results.length, 1);
+	assert.equal(results[0]?.details.output, "ok before failure");
+	const last = finals.at(-1);
+	assert.equal(last?.type, "error");
+	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /failed between tools/);
+	const recovered = await nativeTurn(handle, "after fail between");
+	assert.equal(recovered.finals.at(-1)?.type, "done");
+});
+
+test("native tools: switching agents while a previous turn is still active keeps both turns isolated", async () => {
+	const handle = makeProvider(
+		[fakeAgent({ id: "alpha", name: "Alpha" }), fakeAgent({ id: "beta", name: "Beta" })],
+		{ nativeTools: () => true },
+	);
+	const [alpha, beta] = handle.provider.getModels();
+	assert.ok(alpha && beta);
+
+	const alphaMessages: Message[] = [{ role: "user", content: [{ type: "text", text: "SLOW alpha" }], timestamp: Date.now() }];
+	const alphaFirst = (await collect(handle.provider.streamSimple(alpha, normalizeContext({ messages: alphaMessages }), {}))).at(-1);
+	assert.ok(alphaFirst?.type === "done" && alphaFirst.reason === "toolUse");
+	const alphaCall = alphaFirst.message.content.at(-1);
+	assert.ok(alphaCall?.type === "toolCall");
+
+	// While alpha's mirror tool is pending, run a full native turn on beta.
+	const betaMessages: Message[] = [{ role: "user", content: [{ type: "text", text: "beta turn" }], timestamp: Date.now() }];
+	const betaFirst = (await collect(handle.provider.streamSimple(beta, normalizeContext({ messages: betaMessages }), {}))).at(-1);
+	assert.ok(betaFirst?.type === "done" && betaFirst.reason === "toolUse");
+	const betaCall = betaFirst.message.content.at(-1);
+	assert.ok(betaCall?.type === "toolCall");
+	const betaResult = toToolResult(await handle.awaitTool(betaCall.id, undefined, () => {}));
+	assert.equal(betaResult.details.status, "completed");
+	betaMessages.push(betaFirst.message, {
+		role: "toolResult",
+		toolCallId: betaCall.id,
+		toolName: betaCall.name,
+		content: betaResult.content,
+		details: betaResult.details,
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const betaEnd = (await collect(handle.provider.streamSimple(beta, normalizeContext({ messages: betaMessages }), {}))).at(-1);
+	assert.ok(betaEnd?.type === "done" && betaEnd.reason === "stop");
+
+	// Alpha's earlier mirrored tool call still resolves against alpha's turn and completes cleanly.
+	const alphaResult = toToolResult(await handle.awaitTool(alphaCall.id, undefined, () => {}));
+	assert.equal(alphaResult.details.status, "completed");
+	assert.equal(alphaResult.details.output, "3 matches\nsecond line");
+	alphaMessages.push(alphaFirst.message, {
+		role: "toolResult",
+		toolCallId: alphaCall.id,
+		toolName: alphaCall.name,
+		content: alphaResult.content,
+		details: alphaResult.details,
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const alphaEnd = (await collect(handle.provider.streamSimple(alpha, normalizeContext({ messages: alphaMessages }), {}))).at(-1);
+	assert.ok(alphaEnd?.type === "done" && alphaEnd.reason === "stop");
+});
+
+test("native tools: buffered updates enrich tool metadata before mirroring", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { results } = await nativeTurn(handle, "ENRICH SLOW go");
+	assert.equal(results.length, 2);
+	assert.deepEqual(results[1]?.args, {
+		agent: "fake",
+		title: "enriched edit",
+		kind: "edit",
+		locations: [{ path: "/tmp/enriched.ts", line: 12 }],
+		input: { path: "/tmp/enriched.ts" },
+	});
+});
+
+test("native tools: abort listeners are removed after each attachment ends", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const model = firstModel(handle);
+	const controller = new AbortController();
+
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "MULTITOOL go" }], timestamp: Date.now() }];
+	for (let step = 0; step < 5; step++) {
+		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), { signal: controller.signal }))).at(-1);
+		assert.ok(last);
+		assert.equal(getEventListeners(controller.signal, "abort").length, 0, `expected 0 abort listeners after step ${step}`);
+		if (last.type !== "done" || last.reason !== "toolUse") break;
+		messages.push(last.message);
+		const call = last.message.content.at(-1);
+		assert.ok(call?.type === "toolCall");
+		const result = toToolResult(await handle.awaitTool(call.id, undefined, () => {}));
+		messages.push({
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: result.content,
+			details: result.details,
+			isError: false,
+			timestamp: Date.now(),
+		} as Message);
+	}
+	assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
