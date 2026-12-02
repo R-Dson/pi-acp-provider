@@ -683,6 +683,57 @@ test("a model the agent does not offer fails with the available list", async () 
 	assert.match(last.error.errorMessage ?? "", /does not offer model 'ghost'. Available: fast, smart/);
 });
 
+function offeringAgent(models: string[], settingsLog: string): AcpAgentConfig {
+	const thoughts = Object.fromEntries(models.map((id) => [id, null]));
+	return fakeAgent({ env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: JSON.stringify(thoughts), FAKE_SETTINGS_LOG: settingsLog } });
+}
+
+test("a model id that lost or gained a provider prefix selects the one offered model it names", async (t) => {
+	for (const [offered, requested] of [
+		[["fast", "gemini/gemini-4-hydrogen"], "gemini-4-hydrogen"],
+		[["fast", "gemini-4-hydrogen"], "gemini/gemini-4-hydrogen"],
+		[["fast", "proxy/vendor/model"], "model"],
+		[["fast", "proxy/vendor/model"], "vendor/model"],
+		[["fast", "b/m"], "a/m"],
+	] as const) {
+		const settings = settingsLogPath();
+		t.after(settings.cleanup);
+		const logs: string[] = [];
+		const handle = makeProvider([offeringAgent([...offered], settings.path)], { log: (message) => logs.push(message) });
+		const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: `fake/${requested}` });
+		assert.ok(last?.type === "done", `${requested}: ${last?.type === "error" ? last.error.errorMessage : ""}`);
+		assert.ok(messageText(last.message).includes(`[model=${offered[1]} `), messageText(last.message));
+		assert.deepEqual(settings.read(), [`model=${offered[1]}`]);
+		assert.ok(logs.some((message) => message.includes(`model '${requested}' is offered as '${offered[1]}'`)), logs.join("\n"));
+	}
+});
+
+test("an exact model id wins over a provider-prefixed one", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([offeringAgent(["m", "a/m"], settings.path)]);
+	const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/m" });
+	assert.ok(last?.type === "done");
+	assert.deepEqual(settings.read(), ["model=m"]);
+});
+
+test("a model id whose final segment matches several offered models, or none, is refused", async (t) => {
+	for (const [offered, requested] of [
+		[["a/m", "b/m"], "m"],
+		[["proxy/vendor/m", "other/m"], "vendor/m"],
+		[["a/m", "b/m"], "c/m"],
+		[["fast", "xm"], "m"],
+	] as const) {
+		const settings = settingsLogPath();
+		t.after(settings.cleanup);
+		const handle = makeProvider([offeringAgent([...offered], settings.path)]);
+		const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: `fake/${requested}` });
+		assert.ok(last?.type === "error", requested);
+		assert.equal(last.error.errorMessage, `Fake agent does not offer model '${requested}'. Available: ${offered.join(", ")}.`);
+		assert.deepEqual(settings.read(), []);
+	}
+});
+
 test("stored models are restored without spawning when network is not allowed", async () => {
 	const discovered = makeProvider([modelsAgent("config")]);
 	const first = storeContext();
@@ -718,6 +769,119 @@ test("agents without model support list only their default model after discovery
 	const handle = makeProvider();
 	await handle.provider.refreshModels?.(storeContext().context);
 	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake"]);
+});
+
+const PER_MODEL_THOUGHTS = JSON.stringify({ fast: null, hydrogen: ["low", "medium", "high", "xhigh"], carbon: ["low", "medium", "high"] });
+
+function perModelAgent(settingsLog: string, extraEnv: Record<string, string> = {}): AcpAgentConfig {
+	return fakeAgent({ env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: PER_MODEL_THOUGHTS, FAKE_SETTINGS_LOG: settingsLog, ...extraEnv } });
+}
+
+function settingsLogPath(): { path: string; read: () => string[]; cleanup: () => void } {
+	const dir = mkdtempSync(join(tmpdir(), "acp-settings-"));
+	const path = join(dir, "settings.log");
+	return {
+		path,
+		read: () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []),
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+test("discovery reads each model's own thought_level and restores the initial model", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.deepEqual([...byId.keys()], ["fake", "fake/fast", "fake/hydrogen", "fake/carbon"]);
+
+	// The bare model is the initial one (fast), which offers no reasoning option.
+	assert.equal(byId.get("fake")?.reasoning, false);
+	assert.equal(byId.get("fake")?.thinkingLevelMap, undefined);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/fast")?.thinkingLevelMap, undefined);
+
+	const hydrogen = byId.get("fake/hydrogen");
+	assert.equal(hydrogen?.reasoning, true);
+	assert.deepEqual(hydrogen?.thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null });
+	const carbon = byId.get("fake/carbon");
+	assert.equal(carbon?.reasoning, true);
+	assert.deepEqual(carbon?.thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null });
+
+	// Visits each non-current model once, then switches back to the initial one.
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast"]);
+	const last = await lastEvent(handle, "hi");
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), /\[model=fast /);
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast"]);
+});
+
+test("discovery starting on a reasoning model gives the bare model that model's levels", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_DEFAULT_MODEL: "carbon" })]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.equal(byId.get("fake")?.reasoning, true);
+	assert.equal(byId.get("fake")?.thinkingLevelMap?.xhigh, null);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.deepEqual(settings.read(), ["model=fast", "model=hydrogen", "model=carbon"]);
+});
+
+test("rediscovery of a session moved to a reasoning model keeps the bare model's absent levels", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	// A stream without a Pi session id moves the shared session from its initial model (fast) to hydrogen.
+	const moved = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/hydrogen" });
+	assert.ok(moved?.type === "done");
+	assert.match(messageText(moved.message), /\[model=hydrogen /);
+
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.equal(byId.get("fake")?.reasoning, false);
+	assert.equal(byId.get("fake")?.thinkingLevelMap, undefined);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(byId.get("fake/carbon")?.thinkingLevelMap?.xhigh, null);
+	// Discovery starts on hydrogen and ends back on the initial model.
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=fast", "model=carbon", "model=fast"]);
+});
+
+test("a model that fails to switch during discovery falls back to the initial model's levels", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const logs: string[] = [];
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_DEFAULT_MODEL: "hydrogen", FAKE_FAIL_MODEL: "carbon" })], {
+		log: (message) => logs.push(message),
+	});
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.deepEqual([...byId.keys()], ["fake", "fake/fast", "fake/hydrogen", "fake/carbon"]);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	// Carbon could not be inspected, so it takes the initial model's (hydrogen's) levels.
+	assert.equal(byId.get("fake/carbon")?.reasoning, true);
+	assert.equal(byId.get("fake/carbon")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(byId.get("fake")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.ok(logs.some((message) => /could not switch to model 'carbon' during discovery/.test(message)), logs.join("\n"));
+	assert.ok(!logs.some((message) => /model discovery failed/.test(message)), logs.join("\n"));
+	assert.deepEqual(settings.read(), ["model=fast", "model=carbon", "model=hydrogen"]);
+});
+
+test("a single-model agent is discovered without switching models", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([
+		fakeAgent({
+			env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: JSON.stringify({ fast: ["low", "high"] }), FAKE_SETTINGS_LOG: settings.path },
+		}),
+	]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const fast = handle.provider.getModels().find((model) => model.id === "fake/fast");
+	assert.equal(fast?.thinkingLevelMap?.high, "high");
+	assert.deepEqual(settings.read(), []);
 });
 
 test("an agent slash command sent as the prompt returns the agent's output", async () => {
@@ -1079,16 +1243,6 @@ test("a prompt prepared before the agent restarted is not sent into another conv
 	assert.ok(after?.type === "done");
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
-
-function settingsLogPath(): { path: string; read: () => string[]; cleanup: () => void } {
-	const dir = mkdtempSync(join(tmpdir(), "acp-settings-"));
-	const path = join(dir, "settings.log");
-	return {
-		path,
-		read: () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []),
-		cleanup: () => rmSync(dir, { recursive: true, force: true }),
-	};
-}
 
 test("a replacement's model is applied after a superseded request's settings change lands", async (t) => {
 	const received = settingsLogPath();
