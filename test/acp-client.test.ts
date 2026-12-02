@@ -2,12 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AcpClient, AcpRpcError, type AcpClientOptions, type ServerRequestHandler } from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage, type AcpSessionUpdate } from "../src/acp.ts";
+import { until } from "./helpers.ts";
 
 const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
 
@@ -189,22 +190,28 @@ test("a new session that fails after a drain timeout restarts the agent", async 
 	assert.equal(result.kind, "finished");
 });
 
-test("a replacement session that fails after its caller aborted still restarts the agent", async () => {
+test("a replacement session that fails after its caller aborted still restarts the agent", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	let restarting = false;
 	const client = makeClient({
-		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_DELAY: "500" } },
+		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_GATE: "1", FAKE_GATE_DIR: gateDir } },
 		cancelGraceMs: 200,
+		log: (message) => {
+			if (message.includes("new session after a drain timeout failed")) restarting = true;
+		},
 	});
-	const firstPid = (await client.ensureReady()).name;
+	const firstAgent = (await client.ensureReady()).name;
 	await cancelSlowPrompt(client);
 	const controller = new AbortController();
 	const waiting = client.ensureSession({ signal: controller.signal });
-	// After the 200 ms drain timeout, while the replacement session/new is still pending.
-	await sleep(350);
+	await until(() => existsSync(join(gateDir, "session-new-failing")), "the replacement session/new after the drain timeout");
 	controller.abort();
 	await assert.rejects(waiting, /aborted/);
-	await sleep(400);
+	writeFileSync(join(gateDir, "fail-session"), "");
+	await until(() => restarting, "the client to restart the agent with no caller left");
 	await client.ensureSession();
-	assert.notEqual(client.info?.name, firstPid, "the failed replacement restarted the agent");
+	assert.notEqual(client.info?.name, firstAgent, "the failed replacement restarted the agent");
 });
 
 test("a cancel that drains in time breaks the drain-timeout streak", async () => {
@@ -213,8 +220,8 @@ test("a cancel that drains in time breaks the drain-timeout streak", async () =>
 	const first = await cancelSlowPrompt(client, "SLOW IGNORE-CANCEL");
 	const second = await cancelSlowPrompt(client);
 	assert.notEqual(second, first);
-	// The timely drain settles before anything waits on it.
-	await sleep(100);
+	// WHY: a prompt on the drained session waits for the drain to settle, which resets the streak first.
+	assert.equal((await runPrompt(client, "ECHO drained")).result.kind, "finished");
 	assert.equal(await cancelSlowPrompt(client, "SLOW IGNORE-CANCEL"), second);
 	const third = await client.ensureSession();
 	assert.notEqual(third, second, "the second ignored cancel gets a new session");

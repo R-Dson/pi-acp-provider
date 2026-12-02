@@ -100,6 +100,18 @@ export interface LiveTurnSetup {
 	onRawUpdate: ((params: unknown) => void) | undefined;
 }
 
+/** A Pi request continuing a live turn, linked to the one it took over from; `done` once it stopped waiting. */
+export interface Continuation {
+	readonly previous: Continuation | undefined;
+	done: boolean;
+}
+
+/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
+export interface SteeringRequest {
+	readonly steers: readonly UserMessage[];
+	readonly steered: Promise<boolean>;
+}
+
 export interface TurnLifecycleDeps {
 	lives: Map<string, LiveTurn>;
 	claims: Map<string, AbortController>;
@@ -183,7 +195,7 @@ export class LiveTurn {
 	#unbindAbort: (() => void) | undefined = undefined;
 	/** Events that arrived while no Pi message was attached (Pi was running tools). */
 	#buffer: TurnEvent[] = [];
-	#attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void } | null = null;
+	#attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void; displace: () => void } | null = null;
 	#outcome: TurnOutcome | null = null;
 	/** Whether a `session/prompt` of this turn is in flight. */
 	#running = false;
@@ -209,6 +221,10 @@ export class LiveTurn {
 	#contextUsed: number | undefined = undefined;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	#notice: string | undefined = undefined;
+	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
+	#continuation: Continuation | undefined = undefined;
+	/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
+	#steeringRequest: SteeringRequest | undefined = undefined;
 
 	constructor(setup: LiveTurnSetup, deps: TurnLifecycleDeps) {
 		this.key = setup.key;
@@ -267,6 +283,61 @@ export class LiveTurn {
 		const entry = this.#tools.get(toolCallId);
 		if (!entry || isFinalStatus(entry.reportedStatus)) return undefined;
 		return entry.identities;
+	}
+
+	/**
+	 * Registers a Pi request continuing this turn as the newest one.
+	 * WHY: claimed before the steering await, so an older request that resumes after a newer one
+	 * attached ends itself instead of displacing the newer writer.
+	 */
+	beginContinuation(): Continuation {
+		const continuation: Continuation = { previous: this.#continuation, done: false };
+		this.#continuation = continuation;
+		return continuation;
+	}
+
+	/** Whether `continuation` is the newest Pi request continuing this turn. */
+	isNewestContinuation(continuation: Continuation): boolean {
+		return this.#continuation === continuation;
+	}
+
+	/**
+	 * Ends a continuation that `signal` aborted while it waited, before it handed anything over.
+	 * WHY: only that request was aborted. An older one still waiting on the same steering answer takes
+	 * the turn back and goes on with it; the turn is cancelled only when no request is left to continue it.
+	 */
+	abortContinuation(continuation: Continuation): void {
+		continuation.done = true;
+		if (this.#continuation === continuation) {
+			let survivor = continuation.previous;
+			while (survivor?.done) survivor = survivor.previous;
+			this.#continuation = survivor;
+		}
+		if (this.#continuation === undefined) this.controller.abort();
+	}
+
+	/** The `_session/steering` request a continuation has out, if any. */
+	get steeringRequest(): SteeringRequest | undefined {
+		return this.#steeringRequest;
+	}
+
+	/**
+	 * Sends `steers` with `send` as the turn's one outstanding steering request.
+	 * WARN: the shared request is cleared when it settles, not when the continuation that sent it resumes:
+	 * that one may be aborted meanwhile, and a request left out would wedge later continuations.
+	 */
+	startSteeringRequest(steers: readonly UserMessage[], send: () => Promise<boolean>): SteeringRequest {
+		let request: SteeringRequest | undefined;
+		const steered = (async () => {
+			try {
+				return await send();
+			} finally {
+				if (this.#steeringRequest === request) this.#steeringRequest = undefined;
+			}
+		})();
+		request = { steers, steered };
+		this.#steeringRequest = request;
+		return request;
 	}
 
 	/**
@@ -370,7 +441,20 @@ export class LiveTurn {
 
 	/** Streams the turn into one Pi message until the next tool call or the end of the turn. */
 	attach(writer: MessageWriter, signal: AbortSignal | undefined): void {
+		// WHY: only one Pi message streams a turn; one it replaces would otherwise never end.
+		this.#attached?.displace();
 		this.#bindAbort(this.#outcome ? undefined : signal);
+		// WARN: a request aborted before it attaches (after its last await, before this call) ends here, with a running
+		// turn cancelled above: draining the buffer first could end it at a tool call buffered while Pi ran tools. A turn
+		// that already ended is dropped as `finish` would, so a retry of the same results cannot replay its buffer.
+		if (signal?.aborted) {
+			if (this.#outcome) {
+				this.#buffer.length = 0;
+				this.#release();
+			}
+			writer.fail("aborted", "Request was aborted");
+			return;
+		}
 		const renderTool = createToolRenderer((text) => writer.append("text", text));
 		let ended = false;
 		const endAt = (toolCall: ToolCall): void => {
@@ -416,8 +500,7 @@ export class LiveTurn {
 			if (ended) return;
 			ended = true;
 			this.#attached = null;
-			if (this.#deps.lives.get(this.key) === this) this.#deps.lives.delete(this.key);
-			if (this.#deps.claims.get(this.key) === this.controller) this.#deps.claims.delete(this.key);
+			this.#release();
 			if ("error" in outcome) {
 				failTurn(writer, outcome.error, {
 					aborted: this.controller.signal.aborted,
@@ -429,13 +512,25 @@ export class LiveTurn {
 			else finishTurn(writer, this.agent, outcome.result.stopReason, this.#usage);
 			noteStreamed(this.#deps.syncOf(this), writer.message);
 		};
+		const displace = (): void => {
+			if (ended) return;
+			ended = true;
+			this.#attached = null;
+			writer.fail("aborted", "Another request continued this ACP turn.");
+		};
 		while (this.#buffer.length > 0 && !ended) consume(this.#buffer.shift()!);
 		if (ended) return;
 		if (this.#outcome) {
 			finish(this.#outcome);
 			return;
 		}
-		this.#attached = { consume, finish };
+		this.#attached = { consume, finish, displace };
+	}
+
+	/** Frees the turn's slots in `lives` and `claims` once it ended, unless another turn took them. */
+	#release(): void {
+		if (this.#deps.lives.get(this.key) === this) this.#deps.lives.delete(this.key);
+		if (this.#deps.claims.get(this.key) === this.controller) this.#deps.claims.delete(this.key);
 	}
 
 	/** Waits for a mirrored tool call owned by this turn to reach a final state. */

@@ -1066,8 +1066,24 @@ test("a prompt prepared before the agent restarted is not sent into another conv
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
 
-test("a replacement's model is applied after a superseded request's settings change lands", async () => {
-	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300" } })]);
+function settingsLogPath(): { path: string; read: () => string[]; cleanup: () => void } {
+	const dir = mkdtempSync(join(tmpdir(), "acp-settings-"));
+	const path = join(dir, "settings.log");
+	return {
+		path,
+		read: () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []),
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+test("a replacement's model is applied after a superseded request's settings change lands", async (t) => {
+	const received = settingsLogPath();
+	const applied = settingsLogPath();
+	t.after(received.cleanup);
+	t.after(applied.cleanup);
+	const handle = makeProvider([
+		fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300", FAKE_SETTINGS_LOG: received.path, FAKE_SETTINGS_APPLIED_LOG: applied.path } }),
+	]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((candidate) => candidate.id === "fake/smart");
 	assert.ok(smart);
@@ -1077,20 +1093,29 @@ test("a replacement's model is applied after a superseded request's settings cha
 	assert.ok(warm?.type === "done");
 	assert.match(messageText(warm.message), /\[model=fast /);
 	messages.push(warm.message, { role: "user", content: [{ type: "text", text: "SLOW again" }], timestamp: Date.now() + 1 });
+	// WHY: only lines logged from here on count, so no earlier settings change can satisfy the waits below.
+	const receivedBefore = received.read().length;
+	const appliedBefore = applied.read().length;
 	const superseded = collect(handle.provider.streamSimple(smart, normalizeContext({ messages }), { sessionId: "conv" }));
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	await until(() => received.read().slice(receivedBefore).includes("model=smart"), "the superseded request's model change to reach the agent");
 	// WHY: the fake reads its model when a prompt starts, so the replacement's prompt waits until the
-	// superseded change (sent at about 0 ms, answered at 300 ms) has landed.
+	// superseded change has landed; a replacement that skipped its own change would then run on smart.
 	const replacement = (
 		await collect(
 			handle.provider.streamSimple(bare, normalizeContext({ messages }), {
 				sessionId: "conv",
-				onPayload: () => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 400)),
+				onPayload: async () => {
+					await until(() => applied.read().slice(appliedBefore).includes("model=smart"), "the superseded model change to land");
+					return undefined;
+				},
 			}),
 		)
 	).at(-1);
 	assert.equal((await superseded).at(-1)?.type, "error");
-	assert.ok(replacement?.type === "done", `the replacement ends with ${replacement?.type}`);
+	assert.ok(
+		replacement?.type === "done",
+		`the replacement ends with ${replacement?.type}${replacement?.type === "error" ? `: ${replacement.error.errorMessage}` : ""}`,
+	);
 	assert.match(messageText(replacement.message), /\[model=fast /);
 });
 
@@ -1144,6 +1169,125 @@ test("unexpected throw inside runTurn ends the stream with an error instead of h
 	assert.equal(last?.type, "error");
 	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
 });
+
+/** The stream's events, or "open" when it has not ended within `ms`. */
+async function settledWithin(stream: AssistantMessageEventStream, ms = 2000): Promise<AssistantMessageEvent[] | "open"> {
+	let timer: NodeJS.Timeout | undefined;
+	const open = new Promise<"open">((resolve) => (timer = setTimeout(() => resolve("open"), ms)));
+	try {
+		return await Promise.race([collect(stream), open]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+for (const [label, log] of [
+	["a logging", (_message: string) => {}],
+	["a throwing", (message: string) => {
+		if (message.startsWith("stream crashed")) throw new Error("logger exploded");
+	}],
+] as const) {
+	test(`a request that throws after the stream started ends the stream with an error, with ${label} logger`, async () => {
+		const unhandled: unknown[] = [];
+		const record = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", record);
+		try {
+			const logged: string[] = [];
+			const handle = makeProvider(undefined, {
+				nativeTools: () => {
+					throw new Error("nativeTools exploded");
+				},
+				log: (message) => {
+					logged.push(message);
+					log(message);
+				},
+			});
+			const events = await settledWithin(handle.provider.streamSimple(firstModel(handle), userContext("ECHO boom"), {}));
+			assert.notEqual(events, "open", "the stream must end");
+			const last = events === "open" ? undefined : events.at(-1);
+			assert.ok(last?.type === "error", `the stream ends with ${last?.type}`);
+			assert.equal(last.reason, "error");
+			assert.match(last.error.errorMessage ?? "", /nativeTools exploded/);
+			assert.ok(logged.includes("stream crashed: nativeTools exploded"), "the crash is still logged");
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(unhandled.map(String), []);
+		} finally {
+			process.off("unhandledRejection", record);
+		}
+	});
+}
+
+test("native tools: a second request continuing the same live turn ends the first one's stream", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir } })], { nativeTools: () => true });
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const displaced = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const current = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const ended = await displaced;
+	assert.notEqual(ended, "open", "the displaced stream must end while the turn still runs");
+	const displacedLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(displacedLast?.type === "error", `the displaced stream ends with ${displacedLast?.type}`);
+	assert.equal(displacedLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await current).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the current stream ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0$/);
+});
+
+test("native tools: an older continuation resuming after a newer one attached ends itself and leaves the newer one streaming", async (t) => {
+	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_STEERING: "1", FAKE_STEER_GATE: "1" } })], {
+		nativeTools: () => true,
+	});
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	} as Message);
+	const steer: Message = { role: "user", content: [{ type: "text", text: "STEER-OLD" }], timestamp: Date.now() + 1 };
+	const older = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages: [...messages, steer] }), options));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const newer = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const ended = await older;
+	assert.notEqual(ended, "open", "the older continuation must end");
+	const olderLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(olderLast?.type === "error", `the older continuation ends with ${olderLast?.type}`);
+	assert.equal(olderLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await newer).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the newer continuation ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0/);
+});
+
 for (const [label, hook] of [
 	[
 		"whose payload serializes another session",

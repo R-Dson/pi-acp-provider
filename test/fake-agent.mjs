@@ -55,6 +55,8 @@
  *     FAKE_DEFAULT_MODEL=<id>  the model new sessions start on (default "fast")
  *     FAKE_THOUGHT_CATEGORY=<c>  category of the reasoning option (default "thought_level")
  *     FAKE_SETTING_DELAY=<ms>  applies and answers each session/set_config_option after <ms>
+ *     FAKE_SETTINGS_LOG=<file>  appends "<configId>=<value>" per session/set_config_option
+ *     FAKE_SETTINGS_APPLIED_LOG=<file>  appends "<configId>=<value>" once each change is applied
  *   - "/context"    (whole prompt) answers like an agent slash command
  *   - FAKE_PROTOCOL=n answers initialize with protocol version n
  *   - FAKE_AUTH=1   session/new fails with auth_required until `authenticate`
@@ -102,8 +104,9 @@
  *   - "IGNORE-CANCEL"  in a prompt: that prompt alone behaves as under FAKE_IGNORE_CANCEL
  *   - "BADSESSIONPERM"  asks two permission requests, one without a sessionId and one with a
  *                   numeric one, and replies "BADPERM<<<missing=<outcome>;number=<outcome>>>>"
- *   - FAKE_FAIL_SESSION_N=<n>  the nth session/new of this process fails with an internal error,
- *                   after FAKE_FAIL_SESSION_DELAY=<ms> (default 0)
+ *   - FAKE_FAIL_SESSION_N=<n>  the nth session/new of this process fails with an internal error;
+ *                   with FAKE_FAIL_SESSION_GATE=1 it first creates FAKE_GATE_DIR/session-new-failing,
+ *                   then fails once FAKE_GATE_DIR/fail-session exists
  *   - FAKE_FAIL_PROMPT_N=<n>[,<n>...]  the nth session/prompt of this process (counting every
  *                   prompt, on any session) gets a one-shot internal RPC error instead of running
  *   - FAKE_ORPHAN=<file>  at start, spawns a child in the agent's process group that ignores
@@ -810,7 +813,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			if (!authenticated) replyError(message.id, -32000, "Authentication required");
 			else if (++sessionNewCounter === Number(process.env.FAKE_FAIL_SESSION_N)) {
 				const { id } = message;
-				setTimeout(() => replyError(id, -32603, "fake session/new failure"), Number(process.env.FAKE_FAIL_SESSION_DELAY ?? 0));
+				if (process.env.FAKE_FAIL_SESSION_GATE === "1") {
+					writeFileSync(`${process.env.FAKE_GATE_DIR}/session-new-failing`, "");
+					void gate("fail-session").then(() => replyError(id, -32603, "fake session/new failure"));
+				} else replyError(id, -32603, "fake session/new failure");
 			}
 			else {
 				const sessionId = `sess-${++sessionCounter}`;
@@ -832,8 +838,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				break;
 			}
 			const { id } = message;
+			if (process.env.FAKE_SETTINGS_LOG) appendFileSync(process.env.FAKE_SETTINGS_LOG, `${configId}=${value}\n`);
 			const apply = () => {
 				settings[configId === "model" ? "model" : "thought"] = value;
+				if (process.env.FAKE_SETTINGS_APPLIED_LOG) appendFileSync(process.env.FAKE_SETTINGS_APPLIED_LOG, `${configId}=${value}\n`);
 				reply(id, { configOptions: configOptions() });
 			};
 			const delay = Number(process.env.FAKE_SETTING_DELAY ?? 0);
@@ -861,6 +869,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			const running = activePrompts.get(message.params.sessionId);
 			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
 				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
+			} else if (running && !running.finished && process.env.FAKE_STEER_GATE === "1") {
+				const refusal = process.env.FAKE_STEER_GATE_REFUSAL;
+				if (refusal === undefined) steered.push(steerText);
+				if (process.env.FAKE_STEER_GATE_TOOL === "1") {
+					update(message.params.sessionId, { sessionUpdate: "tool_call", toolCallId: "g1", title: "Gated tool", kind: "execute", status: "in_progress" });
+				}
+				void (process.env.FAKE_STEER_GATE_TOOL === "1" ? sleep(100) : Promise.resolve())
+					.then(() => writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, ""))
+					.then(() => gate("steer-release"))
+					.then(() => {
+						if (refusal === undefined) reply(message.id, { outcome: "steered" });
+						else if (refusal === "error") replyError(message.id, -32603, "fake steering failure");
+						else reply(message.id, JSON.parse(refusal));
+					});
 			} else if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });
