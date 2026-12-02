@@ -12,7 +12,7 @@
 import { generateDiffString, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { AcpToolContent, AcpToolDiff, AcpToolLocation, ToolCallStatus } from "./acp.ts";
+import { isRecord, type AcpToolContent, type AcpToolDiff, type AcpToolLocation, type ToolCallStatus } from "./acp.ts";
 
 export const ACP_TOOL_NAME = "acp_tool";
 
@@ -61,10 +61,49 @@ export function compactInput(rawInput: unknown): unknown {
 	}
 }
 
+function formatJson(value: unknown): string {
+	try {
+		const text = JSON.stringify(value, null, 2);
+		return text ?? String(value);
+	} catch {
+		return String(value);
+	}
+}
+
+function contentBlocksText(items: readonly unknown[]): string {
+	const texts: string[] = [];
+	for (const item of items) {
+		if (!isRecord(item)) continue;
+		if (item.type === "text" && typeof item.text === "string" && item.text) {
+			texts.push(item.text);
+		} else if (item.type === "content" && isRecord(item.content) && item.content.type === "text" && typeof item.content.text === "string" && item.content.text) {
+			texts.push(item.content.text);
+		}
+	}
+	return texts.join("\n");
+}
+
 function rawOutputText(rawOutput: unknown): string {
 	if (rawOutput === undefined || rawOutput === null) return "";
 	if (typeof rawOutput === "string") return rawOutput;
-	if (typeof rawOutput === "object" && "output" in rawOutput && typeof rawOutput.output === "string") return rawOutput.output;
+	if (typeof rawOutput === "number" || typeof rawOutput === "boolean") return String(rawOutput);
+	if (Array.isArray(rawOutput)) {
+		if (rawOutput.length === 0) return "";
+		return contentBlocksText(rawOutput) || formatJson(rawOutput);
+	}
+	if (isRecord(rawOutput)) {
+		if (typeof rawOutput.output === "string") return rawOutput.output;
+		if (typeof rawOutput.text === "string") return rawOutput.text;
+		if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
+			return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
+		}
+		if (typeof rawOutput.content === "string") return rawOutput.content;
+		if (Array.isArray(rawOutput.content)) {
+			const text = contentBlocksText(rawOutput.content);
+			if (text) return text;
+		}
+		if (Object.keys(rawOutput).length > 0) return formatJson(rawOutput);
+	}
 	return "";
 }
 
@@ -121,9 +160,9 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			const paths = (args.locations ?? []).map((location) => (location.line ? `${location.path}:${location.line}` : location.path));
 			const shownPaths = paths.filter((path) => !args.title?.includes(path));
 			if (shownPaths.length > 0) text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
-			if (context.expanded && args.input !== undefined) {
-				text += `\n${theme.fg("muted", JSON.stringify(args.input, null, 2))}`;
-			}
+				if (context.expanded && args.input !== undefined) {
+					text += `\n${theme.fg("muted", formatJson(args.input))}`;
+				}
 			return new Text(text, 0, 0);
 		},
 		renderResult(result, { expanded, isPartial }, theme) {

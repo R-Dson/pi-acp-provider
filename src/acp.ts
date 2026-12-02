@@ -179,8 +179,16 @@ function parseToolContent(content: unknown): AcpToolContent | undefined {
 function parseLocations(locations: unknown): AcpToolLocation[] | undefined {
 	if (!Array.isArray(locations)) return undefined;
 	return locations.flatMap((location): AcpToolLocation[] =>
-		isRecord(location) && typeof location.path === "string"
-			? [{ path: location.path, line: typeof location.line === "number" ? location.line : undefined }]
+		isRecord(location) && typeof location.path === "string" && location.path.length > 0
+			? [
+					{
+						path: location.path,
+						line:
+							typeof location.line === "number" && Number.isSafeInteger(location.line) && location.line > 0
+								? location.line
+								: undefined,
+					},
+				]
 			: [],
 	);
 }

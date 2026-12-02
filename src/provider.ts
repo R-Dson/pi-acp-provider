@@ -14,6 +14,7 @@
  * no per-turn token usage, so usage is zero.
  */
 
+import { randomUUID } from "node:crypto";
 import {
 	createAssistantMessageEventStream,
 	type Api,
@@ -242,7 +243,7 @@ interface ToolWaiter {
 
 interface ToolEntry {
 	title: string | undefined;
-	/** The mirror tool's arguments, fixed by the first update so the tool row does not change. */
+	/** Enriched from updates until mirrored; emitted as a frozen snapshot so rendered rows stay stable. */
 	args: AcpToolArgs | undefined;
 	/** Whether a Pi message already shows this call as a tool row. */
 	mirrored: boolean;
@@ -256,8 +257,12 @@ interface LiveTurn {
 	/** Updates that arrived while no Pi message was attached (Pi was running the mirror tools). */
 	buffer: AcpSessionUpdate[];
 	attached: { consume: (update: AcpSessionUpdate) => void; finish: (outcome: TurnOutcome) => void } | null;
+	abortBinding: { signal: AbortSignal; listener: () => void } | null;
 	outcome: TurnOutcome | null;
 	tools: Map<string, ToolEntry>;
+	mirrorIds: Set<string>;
+	settled: Promise<void>;
+	markSettled: () => void;
 }
 
 /** Renders tool activity as short inline notices in the reply text. */
@@ -375,225 +380,307 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			writer.fail("error", `Unknown ACP agent '${model.id}'. Configure it under "acp.agents" in ~/.pi/agent/settings.json.`);
 			return;
 		}
-		const { agent } = target;
-		const lastMessage = context.messages.at(-1);
-		if (
-			live?.agent.id === agent.id &&
-			lastMessage?.role === "toolResult" &&
-			live.tools.get(lastMessage.toolCallId)?.mirrored
-		) {
-			stream.push({ type: "start", partial: message });
-			attach(live, writer, signal);
-			return;
-		}
-		const promptText = latestUserPrompt(context.messages);
-		if (promptText === null) {
-			writer.fail("error", `No user message found to send to ${agent.name}.`);
-			return;
-		}
-		const acp = getClient(agent);
-		const abortedOrError = (error: unknown): void => {
-			if (signal?.aborted) writer.fail("aborted", "Request was aborted");
-			else if (error instanceof AcpRpcError && error.code === ACP_AUTH_REQUIRED) writer.fail("error", authHint(agent, acp.info));
-			else writer.fail("error", errorMessage(error));
-		};
-
-		// Setup failures (spawn, handshake, session) end the stream before `start`.
-		let sessionId: string;
-		try {
-			sessionId = await acp.ensureSession({ signal });
-			await applySettings(acp, agent, sessionId, target.modelId, model, streamOptions);
-		} catch (error) {
-			abortedOrError(error);
-			return;
-		}
-
-		stream.push({ type: "start", partial: message });
-		const onProviderStreamEvent = streamOptions?.onProviderStreamEvent;
-		const onRawUpdate =
-			onProviderStreamEvent &&
-			((params: unknown) => {
-				Promise.resolve(onProviderStreamEvent(params, model)).catch((error: unknown) =>
-					log?.(`onProviderStreamEvent failed: ${errorMessage(error)}`),
-				);
-			});
-		let payload: unknown;
-		try {
-			const defaultPayload = { sessionId, prompt: [{ type: "text", text: promptText }] };
-			payload = (await streamOptions?.onPayload?.(defaultPayload, model)) ?? defaultPayload;
-		} catch (error) {
-			abortedOrError(error);
-			return;
-		}
-
-		if (options.nativeTools?.()) {
-			if (live) live.controller.abort();
-			const turn: LiveTurn = {
-				agent,
-				controller: new AbortController(),
-				buffer: [],
-				attached: null,
-				outcome: null,
-				tools: new Map(),
+			const { agent } = target;
+			const active = lives.get(agent.id);
+			const lastMessage = context.messages.at(-1);
+			if (
+				active &&
+				lastMessage?.role === "toolResult" &&
+				active.mirrorIds.has(lastMessage.toolCallId)
+			) {
+				stream.push({ type: "start", partial: message });
+				attach(active, writer, signal);
+				return;
+			}
+			const promptText = latestUserPrompt(context.messages);
+			if (promptText === null) {
+				writer.fail("error", `No user message found to send to ${agent.name}.`);
+				return;
+			}
+			const acp = getClient(agent);
+			const abortedOrError = (error: unknown): void => {
+				if (signal?.aborted) writer.fail("aborted", "Request was aborted");
+				else if (error instanceof AcpRpcError && error.code === ACP_AUTH_REQUIRED) writer.fail("error", authHint(agent, acp.info));
+				else writer.fail("error", errorMessage(error));
 			};
-			live = turn;
-			acp
-				.prompt({
+
+			// Setup failures (spawn, handshake, session) end the stream before `start`.
+			let sessionId: string;
+			try {
+				await waitForSettlement(agent.id, signal);
+				sessionId = await acp.ensureSession({ signal });
+				await applySettings(acp, agent, sessionId, target.modelId, model, streamOptions);
+			} catch (error) {
+				abortedOrError(error);
+				return;
+			}
+
+			stream.push({ type: "start", partial: message });
+			const onProviderStreamEvent = streamOptions?.onProviderStreamEvent;
+			const onRawUpdate =
+				onProviderStreamEvent &&
+				((params: unknown) => {
+					Promise.resolve(onProviderStreamEvent(params, model)).catch((error: unknown) =>
+						log?.(`onProviderStreamEvent failed: ${errorMessage(error)}`),
+					);
+				});
+			let payload: unknown;
+			try {
+				const defaultPayload = { sessionId, prompt: [{ type: "text", text: promptText }] };
+				payload = (await streamOptions?.onPayload?.(defaultPayload, model)) ?? defaultPayload;
+				await waitForSettlement(agent.id, signal);
+			} catch (error) {
+				abortedOrError(error);
+				return;
+			}
+
+			if (options.nativeTools?.()) {
+				let markSettled!: () => void;
+				const settled = new Promise<void>((resolve) => {
+					markSettled = resolve;
+				});
+				const turn: LiveTurn = {
+					agent,
+					controller: new AbortController(),
+					buffer: [],
+					attached: null,
+					abortBinding: null,
+					outcome: null,
+					tools: new Map(),
+					mirrorIds: new Set(),
+					settled,
+					markSettled,
+				};
+				lives.set(agent.id, turn);
+				acp
+					.prompt({
+						sessionId,
+						payload,
+						signal: turn.controller.signal,
+						onRawUpdate,
+						onUpdate: (update) => dispatch(turn, update),
+					})
+					.then(
+						(result) => settleTurn(turn, { result }),
+						(error: unknown) => settleTurn(turn, { error, auth: acp.info }),
+					);
+				attach(turn, writer, signal);
+				return;
+			}
+
+			const renderTool = createToolRenderer((text) => writer.append("text", text));
+			try {
+				const result = await acp.prompt({
 					sessionId,
 					payload,
-					signal: turn.controller.signal,
+					signal,
 					onRawUpdate,
-					onUpdate: (update) => dispatch(turn, update),
-				})
-				.then(
-					(result) => settleTurn(turn, { result }),
-					(error: unknown) => settleTurn(turn, { error, auth: acp.info }),
-				);
-			attach(turn, writer, signal);
-			return;
-		}
-
-		const renderTool = createToolRenderer((text) => writer.append("text", text));
-		try {
-			const result = await acp.prompt({
-				sessionId,
-				payload,
-				signal,
-				onRawUpdate,
-				onUpdate: (update) => {
-					if (update.type === "agent_message_chunk") writer.append("text", update.text);
-					else if (update.type === "agent_thought_chunk") writer.append("thinking", update.text);
-					else renderTool(update);
-				},
-			});
-			if (result.kind === "aborted") writer.fail("aborted", "Request was aborted");
-			else finishTurn(writer, agent, result.stopReason);
-		} catch (error) {
-			abortedOrError(error);
-		}
-	}
-
-	/** The ACP turn being shown with native tool rows; it spans several Pi messages. */
-	let live: LiveTurn | null = null;
-
-	/** Records an update, then hands it to the attached message or buffers it for the next one. */
-	function dispatch(turn: LiveTurn, update: AcpSessionUpdate): void {
-		if (update.type === "tool_call" || update.type === "tool_call_update") {
-			let entry = turn.tools.get(update.toolCallId);
-			if (!entry) {
-				entry = {
-					title: undefined,
-					args: undefined,
-					mirrored: false,
-					state: { status: undefined, content: { text: [], diffs: [], terminals: [] }, rawOutput: undefined },
-					waiters: new Set(),
-				};
-				turn.tools.set(update.toolCallId, entry);
+					onUpdate: (update) => {
+						if (update.type === "agent_message_chunk") writer.append("text", update.text);
+						else if (update.type === "agent_thought_chunk") writer.append("thinking", update.text);
+						else renderTool(update);
+					},
+				});
+				if (result.kind === "aborted") writer.fail("aborted", "Request was aborted");
+				else finishTurn(writer, agent, result.stopReason);
+			} catch (error) {
+				abortedOrError(error);
 			}
-			if (update.title) entry.title = update.title;
-			if (update.status) entry.state.status = update.status;
-			if (update.content) entry.state.content = update.content;
-			if (update.rawOutput !== undefined) entry.state.rawOutput = update.rawOutput;
-			entry.args ??= {
-				agent: turn.agent.id,
-				title: entry.title ?? "tool",
-				...(update.kind ? { kind: update.kind } : {}),
-				...(update.locations?.length ? { locations: update.locations } : {}),
-				...(compactInput(update.rawInput) !== undefined ? { input: compactInput(update.rawInput) } : {}),
+		}
+
+		/** Live ACP turns being shown with native tool rows, keyed by agent id; each spans several Pi messages. */
+		const lives = new Map<string, LiveTurn>();
+		/** Turns aborted to make way for a replacement prompt, keyed by agent id, until their `acp.prompt()` settles. */
+		const settling = new Map<string, Promise<void>>();
+		/** Mirrored tool calls keyed by Pi `toolCall.id`, independent of which turn is active. */
+		const mirrors = new Map<string, { turn: LiveTurn; entry: ToolEntry }>();
+
+		function unbindAbort(turn: LiveTurn): void {
+			if (!turn.abortBinding) return;
+			turn.abortBinding.signal.removeEventListener("abort", turn.abortBinding.listener);
+			turn.abortBinding = null;
+		}
+
+		function bindAbort(turn: LiveTurn, signal: AbortSignal | undefined): void {
+			unbindAbort(turn);
+			if (!signal) return;
+			if (signal.aborted) {
+				turn.controller.abort();
+				return;
+			}
+			const listener = (): void => turn.controller.abort();
+			signal.addEventListener("abort", listener, { once: true });
+			turn.abortBinding = { signal, listener };
+		}
+
+		function releaseMirrors(turn: LiveTurn): void {
+			for (const id of turn.mirrorIds) mirrors.delete(id);
+			turn.mirrorIds.clear();
+		}
+
+		async function waitForSettlement(agentId: string, signal: AbortSignal | undefined): Promise<void> {
+			const previous = lives.get(agentId);
+			if (previous) {
+				lives.delete(agentId);
+				unbindAbort(previous);
+				const done = previous.settled.then(() => releaseMirrors(previous));
+				settling.set(agentId, done);
+				previous.controller.abort();
+			}
+			while (true) {
+				const pending = settling.get(agentId);
+				if (!pending) return;
+				if (signal?.aborted) throw new Error("Request was aborted");
+				await new Promise<void>((resolve, reject) => {
+					const onAbort = (): void => reject(new Error("Request was aborted"));
+					signal?.addEventListener("abort", onAbort, { once: true });
+					pending.then(() => {
+						signal?.removeEventListener("abort", onAbort);
+						resolve();
+					});
+				});
+				if (settling.get(agentId) === pending) settling.delete(agentId);
+			}
+		}
+
+		/** Records an update, then hands it to the attached message or buffers it for the next one. */
+		function dispatch(turn: LiveTurn, update: AcpSessionUpdate): void {
+			if (update.type === "tool_call" || update.type === "tool_call_update") {
+				let entry = turn.tools.get(update.toolCallId);
+				if (!entry) {
+					entry = {
+						title: undefined,
+						args: undefined,
+						mirrored: false,
+						state: { status: undefined, content: { text: [], diffs: [], terminals: [] }, rawOutput: undefined },
+						waiters: new Set(),
+					};
+					turn.tools.set(update.toolCallId, entry);
+				}
+				if (update.title) entry.title = update.title;
+				if (update.status) entry.state.status = update.status;
+				if (update.content) entry.state.content = update.content;
+				if (update.rawOutput !== undefined) entry.state.rawOutput = update.rawOutput;
+				if (!entry.mirrored) {
+					const args: AcpToolArgs = entry.args ?? { agent: turn.agent.id, title: entry.title ?? "tool" };
+					if (update.title) args.title = update.title;
+					if (update.kind) args.kind = update.kind;
+					if (update.locations?.length) args.locations = update.locations;
+					const input = compactInput(update.rawInput);
+					if (input !== undefined) args.input = input;
+					entry.args = args;
+				}
+				if (entry.mirrored) notifyWaiters(entry);
+			}
+			if (turn.attached) turn.attached.consume(update);
+			else turn.buffer.push(update);
+		}
+
+		function notifyWaiters(entry: ToolEntry, force = false): void {
+			const final = force || entry.state.status === "completed" || entry.state.status === "failed";
+			for (const waiter of [...entry.waiters]) {
+				if (final) {
+					entry.waiters.delete(waiter);
+					waiter.resolve(entry.state);
+				} else waiter.onPartial(entry.state);
+			}
+		}
+
+		/** Streams the turn into one Pi message until the next new tool call or the end of the turn. */
+		function attach(turn: LiveTurn, writer: MessageWriter, signal: AbortSignal | undefined): void {
+			bindAbort(turn, signal);
+			let ended = false;
+			const consume = (update: AcpSessionUpdate): void => {
+				if (ended) return;
+				if (update.type === "agent_message_chunk") writer.append("text", update.text);
+				else if (update.type === "agent_thought_chunk") writer.append("thinking", update.text);
+				else {
+					const entry = turn.tools.get(update.toolCallId);
+					if (!entry || entry.mirrored) return;
+					entry.mirrored = true;
+					ended = true;
+					turn.attached = null;
+					unbindAbort(turn);
+					const mirrorId = `acp_${randomUUID()}`;
+					turn.mirrorIds.add(mirrorId);
+					mirrors.set(mirrorId, { turn, entry });
+					const args: AcpToolArgs = entry.args
+						? {
+								...entry.args,
+								...(entry.args.locations ? { locations: entry.args.locations.map((location) => ({ ...location })) } : {}),
+							}
+						: { agent: turn.agent.id, title: entry.title ?? "tool" };
+					writer.toolUse({
+						type: "toolCall",
+						id: mirrorId,
+						name: ACP_TOOL_NAME,
+						arguments: args as unknown as ToolCall["arguments"],
+					});
+				}
 			};
-			if (entry.mirrored) notifyWaiters(entry);
-		}
-		if (turn.attached) turn.attached.consume(update);
-		else turn.buffer.push(update);
-	}
-
-	function notifyWaiters(entry: ToolEntry, force = false): void {
-		const final = force || entry.state.status === "completed" || entry.state.status === "failed";
-		for (const waiter of [...entry.waiters]) {
-			if (final) {
-				entry.waiters.delete(waiter);
-				waiter.resolve(entry.state);
-			} else waiter.onPartial(entry.state);
-		}
-	}
-
-	/** Streams the turn into one Pi message until the next new tool call or the end of the turn. */
-	function attach(turn: LiveTurn, writer: MessageWriter, signal: AbortSignal | undefined): void {
-		if (signal?.aborted) turn.controller.abort();
-		else signal?.addEventListener("abort", () => turn.controller.abort(), { once: true });
-		let ended = false;
-		const consume = (update: AcpSessionUpdate): void => {
-			if (ended) return;
-			if (update.type === "agent_message_chunk") writer.append("text", update.text);
-			else if (update.type === "agent_thought_chunk") writer.append("thinking", update.text);
-			else {
-				const entry = turn.tools.get(update.toolCallId);
-				if (!entry || entry.mirrored) return;
-				entry.mirrored = true;
+			const finish = (outcome: TurnOutcome): void => {
+				if (ended) return;
 				ended = true;
 				turn.attached = null;
-				writer.toolUse({
-					type: "toolCall",
-					id: update.toolCallId,
-					name: ACP_TOOL_NAME,
-					arguments: (entry.args ?? { agent: turn.agent.id, title: entry.title ?? "tool" }) as unknown as ToolCall["arguments"],
-				});
-			}
-		};
-		const finish = (outcome: TurnOutcome): void => {
+				unbindAbort(turn);
+				if (lives.get(turn.agent.id) === turn) lives.delete(turn.agent.id);
+				releaseMirrors(turn);
+				if ("error" in outcome) {
+					if (turn.controller.signal.aborted) writer.fail("aborted", "Request was aborted");
+					else if (outcome.error instanceof AcpRpcError && outcome.error.code === ACP_AUTH_REQUIRED)
+						writer.fail("error", authHint(turn.agent, outcome.auth));
+					else writer.fail("error", errorMessage(outcome.error));
+				} else if (outcome.result.kind === "aborted") writer.fail("aborted", "Request was aborted");
+				else finishTurn(writer, turn.agent, outcome.result.stopReason);
+			};
+			while (turn.buffer.length > 0 && !ended) consume(turn.buffer.shift()!);
 			if (ended) return;
-			ended = true;
-			turn.attached = null;
-			if (live === turn) live = null;
-			if ("error" in outcome) {
-				if (turn.controller.signal.aborted) writer.fail("aborted", "Request was aborted");
-				else if (outcome.error instanceof AcpRpcError && outcome.error.code === ACP_AUTH_REQUIRED)
-					writer.fail("error", authHint(turn.agent, outcome.auth));
-				else writer.fail("error", errorMessage(outcome.error));
-			} else if (outcome.result.kind === "aborted") writer.fail("aborted", "Request was aborted");
-			else finishTurn(writer, turn.agent, outcome.result.stopReason);
+			if (turn.outcome) {
+				finish(turn.outcome);
+				return;
+			}
+			turn.attached = { consume, finish };
+		}
+
+		function settleTurn(turn: LiveTurn, outcome: TurnOutcome): void {
+			turn.outcome = outcome;
+			// Mirrored calls the agent never finalized end with what it last reported.
+			for (const entry of turn.tools.values()) notifyWaiters(entry, true);
+			turn.attached?.finish(outcome);
+			unbindAbort(turn);
+			turn.markSettled();
+		}
+
+		const awaitTool: AwaitTool = (toolCallId, signal, onPartial) => {
+			const target = mirrors.get(toolCallId);
+			if (!target) {
+				return Promise.resolve({ status: "failed", content: { text: ["This ACP turn is no longer running."], diffs: [], terminals: [] }, rawOutput: undefined });
+			}
+			const { turn, entry } = target;
+			if (turn.outcome || entry.state.status === "completed" || entry.state.status === "failed") {
+				mirrors.delete(toolCallId);
+				return Promise.resolve(entry.state);
+			}
+			return new Promise((resolve, reject) => {
+				const waiter: ToolWaiter = {
+					resolve: (state) => {
+						signal?.removeEventListener("abort", onAbort);
+						mirrors.delete(toolCallId);
+						resolve(state);
+					},
+					onPartial,
+				};
+				const onAbort = (): void => {
+					entry.waiters.delete(waiter);
+					mirrors.delete(toolCallId);
+					turn.controller.abort();
+					reject(new Error("Request was aborted"));
+				};
+				if (signal?.aborted) return onAbort();
+				signal?.addEventListener("abort", onAbort, { once: true });
+				entry.waiters.add(waiter);
+			});
 		};
-		while (turn.buffer.length > 0 && !ended) consume(turn.buffer.shift()!);
-		if (ended) return;
-		if (turn.outcome) {
-			finish(turn.outcome);
-			return;
-		}
-		turn.attached = { consume, finish };
-	}
-
-	function settleTurn(turn: LiveTurn, outcome: TurnOutcome): void {
-		turn.outcome = outcome;
-		// Mirrored calls the agent never finalized end with what it last reported.
-		for (const entry of turn.tools.values()) notifyWaiters(entry, true);
-		turn.attached?.finish(outcome);
-	}
-
-	const awaitTool: AwaitTool = (toolCallId, signal, onPartial) => {
-		const turn = live;
-		const entry = turn?.tools.get(toolCallId);
-		if (!turn || !entry) {
-			return Promise.resolve({ status: "failed", content: { text: ["This ACP turn is no longer running."], diffs: [], terminals: [] }, rawOutput: undefined });
-		}
-		if (turn.outcome || entry.state.status === "completed" || entry.state.status === "failed") return Promise.resolve(entry.state);
-		return new Promise((resolve, reject) => {
-			const waiter: ToolWaiter = {
-				resolve: (state) => {
-					signal?.removeEventListener("abort", onAbort);
-					resolve(state);
-				},
-				onPartial,
-			};
-			const onAbort = (): void => {
-				entry.waiters.delete(waiter);
-				turn.controller.abort();
-				reject(new Error("Request was aborted"));
-			};
-			if (signal?.aborted) return onAbort();
-			signal?.addEventListener("abort", onAbort, { once: true });
-			entry.waiters.add(waiter);
-		});
-	};
 
 	/** Switches the session to the chosen model and Pi's thinking level, when the agent supports them. */
 	async function applySettings(
@@ -689,20 +776,33 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		streamSimple: stream,
 	};
 
-	return {
-		provider,
-		resetSession(nextCwd: string): void {
-			cwd = nextCwd;
-			for (const client of clients.values()) client.resetSession(nextCwd);
-		},
-		agentFor: (modelId) => parseModelId(modelId, agents)?.agent.id,
-		awaitTool,
-		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
-		dispose(): void {
-			live?.controller.abort();
-			live = null;
-			for (const client of clients.values()) client.dispose();
-			clients.clear();
-		},
-	};
+		return {
+			provider,
+			resetSession(nextCwd: string): void {
+				cwd = nextCwd;
+				for (const [agentId, active] of lives) {
+					lives.delete(agentId);
+					unbindAbort(active);
+					settling.set(agentId, active.settled.then(() => releaseMirrors(active)));
+					active.controller.abort();
+				}
+				for (const client of clients.values()) client.resetSession(nextCwd);
+			},
+			agentFor: (modelId) => parseModelId(modelId, agents)?.agent.id,
+			awaitTool,
+			commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
+			dispose(): void {
+				for (const [agentId, active] of lives) {
+					lives.delete(agentId);
+					unbindAbort(active);
+					active.controller.abort();
+					releaseMirrors(active);
+				}
+				lives.clear();
+				settling.clear();
+				mirrors.clear();
+				for (const client of clients.values()) client.dispose();
+				clients.clear();
+			},
+		};
 }
