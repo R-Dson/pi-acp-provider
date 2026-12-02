@@ -75,7 +75,7 @@ import {
 	type PromptPart,
 	type SyncState,
 } from "./session-sync.ts";
-import { LiveTurn, createTurnLifecycle } from "./live-turn.ts";
+import { createTurnLifecycle, type LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
 import { conversation, messageKey, renderTranscript, tagged, userBlocks, type AcpContentBlock } from "./transcript.ts";
 
@@ -190,8 +190,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	// process; routing and sync lookups must match the session instance, never the id alone.
 	const isCurrent = (turn: LiveTurn): boolean => turn.instance !== undefined && turn.instance === turn.acp.instance(turn.sessionId);
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
-	const { enqueuePrompt, startPrompt, dispatch, notifyWaiters, settlePiCall, settleAllPiCalls, attach, awaitTool } = createTurnLifecycle({ lives, claims, pendingSteers, syncOf, reportedWindows, log });
-	const bridge = createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatch, notifyWaiters, settlePiCall, log });
+	const { createTurn, awaitTool } = createTurnLifecycle({ lives, claims, pendingSteers, syncOf, reportedWindows, log });
+	const bridge = createPiToolBridge({ lives, isCurrent, wiringOf, log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
 	const answerServerRequest = async (
@@ -360,14 +360,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			syncOf(live)?.ownStamps.add(message.timestamp);
 			stream.push({ type: "start", partial: message });
 			await continueTurn(live, tail);
-			attach(live, writer, signal);
+			live.attach(writer, signal);
 			return;
 		}
 
-		if (live) {
-			live.unbindAbort?.();
-			settleAllPiCalls(live, "The turn ended before Pi ran this tool.");
-		}
+		live?.abandon("The turn ended before Pi ran this tool.");
 		claims.get(key)?.abort();
 		claims.delete(key);
 		lives.delete(key);
@@ -437,7 +434,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		}
 		const sentSteers = sent.flatMap((part) => (part.steer === undefined ? [] : [part.steer]));
 
-		const turn = new LiveTurn({
+		const turn = createTurn({
 			key,
 			agent,
 			modelId: model.id,
@@ -450,17 +447,13 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			onRawUpdate,
 		});
 		lives.set(key, turn);
-		startPrompt(turn, { payload, commit: () => prompt.commit(sent), steers: sentSteers });
-		attach(turn, writer, signal);
+		turn.startPrompt({ payload, commit: () => prompt.commit(sent), steers: sentSteers });
+		turn.attach(writer, signal);
 	}
 
 	/** Whether the messages Pi added answer tool calls of `turn`, so the same ACP turn goes on. */
 	function continuesLiveTurn(turn: LiveTurn, tail: readonly Message[]): boolean {
-		return tail.some(
-			(candidate) =>
-				candidate.role === "toolResult" &&
-				(turn.issued.has(candidate.toolCallId) || turn.mirrors.has(candidate.toolCallId)),
-		);
+		return tail.some((candidate) => candidate.role === "toolResult" && turn.ownsToolCall(candidate.toolCallId));
 	}
 
 	/**
@@ -470,7 +463,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	async function continueTurn(turn: LiveTurn, tail: readonly Message[]): Promise<void> {
 		const state = syncOf(turn);
 		const results = tail.filter(
-			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.piCalls.has(candidate.toolCallId),
+			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.hasPiCall(candidate.toolCallId),
 		);
 		const steers = tail.filter(
 			(candidate): candidate is UserMessage =>
@@ -482,7 +475,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 
 		let steerDelivered = steerBlocks.length === 0;
 		// The steer goes first, so the agent has it queued before it reads the tool results.
-		if (!steerDelivered && turn.steering && turn.running) {
+		if (!steerDelivered && turn.steering && turn.isRunning) {
 			try {
 				steerDelivered = (await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered";
 				if (steerDelivered) pendingSteers.deliver(turn.key, state, steerKeys);
@@ -491,7 +484,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			}
 		}
 		for (const [index, result] of results.entries()) {
-			if (!turn.piCalls.has(result.toolCallId)) continue;
+			if (!turn.hasPiCall(result.toolCallId)) continue;
 			const reply = toMcpResult(result);
 			if (!steerDelivered && index === results.length - 1) {
 				// WHY: MCP results carry images whatever the agent's prompt capabilities say.
@@ -508,11 +501,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 				steerDelivered = true;
 				pendingSteers.deliver(turn.key, state, steerKeys);
 			}
-			settlePiCall(turn, result.toolCallId, reply);
+			turn.settlePiCall(result.toolCallId, reply);
 		}
 		if (steerDelivered) return;
 		pendingSteers.hold(turn.key, steers);
-		enqueuePrompt(turn, {
+		turn.enqueuePrompt({
 			payload: { sessionId: turn.sessionId, prompt: steerBlocks },
 			commit: () => pendingSteers.deliver(turn.key, syncOf(turn), steerKeys),
 			steers: steerKeys,
@@ -611,10 +604,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		provider,
 		resetSession(nextCwd: string): void {
 			cwd = nextCwd;
-			for (const turn of lives.values()) {
-				turn.unbindAbort?.();
-				settleAllPiCalls(turn, "The turn ended before Pi ran this tool.");
-			}
+			for (const turn of lives.values()) turn.abandon("The turn ended before Pi ran this tool.");
 			for (const claim of claims.values()) claim.abort();
 			claims.clear();
 			lives.clear();
@@ -625,10 +615,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		awaitTool,
 		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
 		dispose(): void {
-			for (const turn of lives.values()) {
-				turn.unbindAbort?.();
-				settleAllPiCalls(turn, "The turn ended before Pi ran this tool.");
-			}
+			for (const turn of lives.values()) turn.abandon("The turn ended before Pi ran this tool.");
 			for (const claim of claims.values()) claim.abort();
 			claims.clear();
 			lives.clear();

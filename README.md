@@ -331,6 +331,9 @@ Global keys:
 
 ## Development
 
+Running the test suite requires Node.js 22.6 or newer because `npm test` runs
+the TypeScript test files directly with `--experimental-strip-types`.
+
 ```bash
 npm run typecheck   # strict tsc, no emit
 npm test            # node:test suite against a scripted fake ACP agent (Node 22.6+)

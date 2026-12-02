@@ -1,35 +1,19 @@
-import { randomUUID } from "node:crypto";
 import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance, SessionSetup } from "./acp-client.ts";
-import { emptyToolContent, errorMessage, isFinalStatus, isRecord, structuredToolIdentities } from "./acp.ts";
+import { errorMessage, isRecord, structuredToolIdentities } from "./acp.ts";
 import { PI_MCP_SERVER, deepMerge, type AcpAgentConfig } from "./config.ts";
 import { PiMcpServer, toMcpTool, type McpCall, type McpCallResult, type McpTool } from "./mcp-server.ts";
 import { ACP_TOOL_NAME } from "./native-tools.ts";
-import type { SyncState } from "./session-sync.ts";
-import { PI_TOOL_NAME, piToolRef, type LiveTurn, type createTurnLifecycle } from "./live-turn.ts";
-
-type TurnLifecycle = ReturnType<typeof createTurnLifecycle>;
+import { PI_TOOL_NAME, sameJson, type LiveTurn } from "./live-turn.ts";
 
 export interface PiToolBridgeDeps {
 	lives: Map<string, LiveTurn>;
 	isCurrent: (turn: LiveTurn) => boolean;
-	syncOf: (turn: LiveTurn) => SyncState | undefined;
 	wiringOf: (client: AcpClient) => Map<string, string>;
-	dispatch: TurnLifecycle["dispatch"];
-	notifyWaiters: TurnLifecycle["notifyWaiters"];
-	settlePiCall: TurnLifecycle["settlePiCall"];
 	log: ((message: string) => void) | undefined;
 }
 
-function sameJson(left: unknown, right: unknown): boolean {
-	try {
-		return JSON.stringify(left) === JSON.stringify(right);
-	} catch {
-		return false;
-	}
-}
-
-export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatch, notifyWaiters, settlePiCall, log }: PiToolBridgeDeps) {
+export function createPiToolBridge({ lives, isCurrent, wiringOf, log }: PiToolBridgeDeps) {
 	/** The tools served to each agent in each conversation, by `LiveTurn.key`, from that conversation's latest Pi context. */
 	const served = new Map<string, McpTool[]>();
 	/** The `served` key each minted MCP nonce lists and calls tools from, until it is revoked. */
@@ -56,22 +40,14 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 	 */
 	function isPiToolPermission(agent: AcpAgentConfig, client: AcpClient, sessionId: string | undefined, params: unknown): boolean {
 		const turn = liveOn(client, sessionId);
-		if (
-			!turn ||
-			turn.agent.id !== agent.id ||
-			!turn.accepting ||
-			turn.outcome ||
-			turn.controller.signal.aborted
-		) {
-			return false;
-		}
+		if (!turn || turn.agent.id !== agent.id || !turn.isAccepting) return false;
 		if (![...nonceSessions.values()].some((owner) => owner.agentId === agent.id && owner.sessionId === sessionId && owner.instance === turn.instance)) return false;
 		const toolCall = isRecord(params) && isRecord(params.toolCall) ? params.toolCall : undefined;
 		const id = typeof toolCall?.toolCallId === "string" ? toolCall.toolCallId : undefined;
-		const entry = id === undefined ? undefined : turn.tools.get(id);
-		if (!toolCall || !entry || isFinalStatus(entry.reportedStatus)) return false;
+		const identities = id === undefined ? undefined : turn.activeToolIdentities(id);
+		if (!toolCall || !identities) return false;
 		const tools = new Set(
-			[...structuredToolIdentities(toolCall), ...entry.identities].map((identity) =>
+			[...structuredToolIdentities(toolCall), ...identities].map((identity) =>
 				typeof identity === "string" ? (PI_TOOL_NAME.exec(identity)?.[1] ?? null) : null,
 			),
 		);
@@ -184,54 +160,13 @@ export function createPiToolBridge({ lives, isCurrent, syncOf, wiringOf, dispatc
 			[...lives.values()].find(
 				(candidate) => candidate.agent.id === owner.agentId && candidate.instance === owner.instance && isCurrent(candidate),
 			);
-		if (
-			!turn ||
-			turn.agent.id !== call.agentId ||
-			!turn.accepting ||
-			turn.outcome ||
-			turn.controller.signal.aborted
-		) {
+		if (!turn || turn.agent.id !== call.agentId || !turn.isAccepting) {
 			return Promise.reject(new Error("Pi is not running a turn for this agent, so its tools are unavailable."));
 		}
 		if (!(served.get(turn.key) ?? []).some((tool) => tool.name === call.name)) {
 			return Promise.reject(new Error(`Pi has no tool named '${call.name}'.`));
 		}
-		const cancelled: McpCallResult = { content: [{ type: "text", text: "The tool call was cancelled." }], isError: true };
-		if (call.signal.aborted) return Promise.resolve(cancelled);
-		// The agent's own report of this call is shown by Pi's tool row instead.
-		for (const entry of [...turn.tools.values()].reverse()) {
-			if (entry.piOwned || isFinalStatus(entry.state.status)) continue;
-			if (piToolRef(undefined, entry.title) === call.name || sameJson(entry.rawInput, call.arguments)) {
-				entry.piOwned = true;
-				break;
-			}
-		}
-		// A mirrored row Pi is waiting on would block it from running this call, which the agent waits on.
-		for (const entry of turn.tools.values()) {
-			if (entry.waiters.size === 0) continue;
-			if (entry.piOwned) entry.state = { ...entry.state, status: "completed", content: { ...emptyToolContent(), text: [`Handed to Pi as ${call.name}.`] } };
-			notifyWaiters(entry, true);
-		}
-		const id = `pi_${randomUUID()}`;
-		turn.issued.add(id);
-		syncOf(turn)?.ours.add(id);
-		return new Promise<McpCallResult>((resolve) => {
-			let settled = false;
-			const onAbort = (): void => {
-				settlePiCall(turn, id, cancelled);
-			};
-			call.signal.addEventListener("abort", onAbort, { once: true });
-			turn.piCalls.set(id, {
-				name: call.name,
-				settle: (result) => {
-					if (settled) return;
-					settled = true;
-					call.signal.removeEventListener("abort", onAbort);
-					resolve(result);
-				},
-			});
-			dispatch(turn, { type: "pi_tool_call", id, name: call.name, arguments: call.arguments });
-		});
+		return turn.handoffPiCall(call.name, call.arguments, call.signal);
 	}
 
 	return {

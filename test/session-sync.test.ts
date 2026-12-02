@@ -341,3 +341,28 @@ test("partsIn counts a rewritten block as not sent, and a rebuilt identical one 
 	const rewritten = [prompt.blocks[0], { type: "text", text: "changed" }];
 	assert.deepEqual(partsIn(prompt.parts, { prompt: rewritten }), prompt.parts.slice(0, 1));
 });
+
+test("partsIn treats ambiguous rebuilt identical blocks as not sent, while kept references stay distinct", () => {
+	const state = newSyncState("");
+	const prompt = build(state, [user("same"), user("same")]);
+	assert.equal(prompt.parts.length, 2);
+	const rebuiltOne = [{ ...prompt.blocks[0]! }];
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuiltOne }), [], "a single rebuilt copy cannot disambiguate which identical block survived");
+	const rebuiltBoth = prompt.blocks.map((block) => ({ ...block }));
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuiltBoth }), [], "rebuilt duplicate blocks count as not sent rather than risking silent loss");
+	const keptSecond = [prompt.blocks[1]!];
+	assert.deepEqual(partsIn(prompt.parts, { prompt: keptSecond }), prompt.parts.slice(1, 2));
+});
+
+test("session sync keeps distinct messages with identical timestamp and length separate", () => {
+	const state = newSyncState("");
+	const sameStamp = ++clock;
+	const first: UserMessage = { role: "user", content: [{ type: "text", text: "alpha" }], timestamp: sameStamp };
+	const second: UserMessage = { role: "user", content: [{ type: "text", text: "omega" }], timestamp: sameStamp };
+	const a1 = reply("answered alpha");
+	streamed(state, build(state, [first]), a1);
+	assert.ok(state.delivered.has(messageKey(first)));
+	assert.ok(!state.delivered.has(messageKey(second)));
+	const next = build(state, [first, a1, second]);
+	assert.deepEqual(texts(next), ["omega"]);
+});
