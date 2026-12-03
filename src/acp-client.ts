@@ -10,34 +10,12 @@
  * Nothing here is agent-specific: any command that speaks ACP v1 works.
  */
 
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createRequire } from "node:module";
-import {
-	ACP_AUTH_REQUIRED,
-	ACP_PROTOCOL_VERSION,
-	RPC_INTERNAL_ERROR,
-	isRecord,
-	parseAvailableCommands,
-	parseConfigOptionUpdate,
-	parseInitializeResult,
-	parseNewSessionResult,
-	parsePromptUsage,
-	parseRpcMessage,
-	parseSessionConfig,
-	parseSessionUpdate,
-	parseSteerOutcome,
-	parseStopReason,
-	type AcpAgentInfo,
-	type AcpCommand,
-	type AcpSessionConfig,
-	type AcpSessionUpdate,
-	type AcpStopReason,
-	type AcpUsage,
-	type RpcId,
-} from "./acp.ts";
+import { spawn } from "node:child_process";
+import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
+import packageInfo from "../package.json" with { type: "json" };
+import { ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, RPC_INTERNAL_ERROR, errorMessage, isRecord, parseAvailableCommands, parseConfigOptionUpdate, parseInitializeResult, parseNewSessionResult, parsePromptUsage, parseRpcMessage, parseSessionConfig, parseSessionUpdate, parseSteerOutcome, parseStopReason, readLines } from "./acp.ts";
+import type { AcpAgentInfo, AcpCommand, AcpSessionConfig, AcpSessionUpdate, AcpStopReason, AcpUsage, JsonObject, JsonValue, RpcId } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
-
-export type AcpConnectionState = "uninitialized" | "starting" | "ready" | "disposed";
 
 export interface ServerRequest {
 	method: string;
@@ -48,8 +26,8 @@ export interface ServerRequest {
 	signal: AbortSignal | undefined;
 }
 
-/** Answers server-initiated requests such as `session/request_permission`. */
-export type ServerRequestHandler = (request: ServerRequest) => Promise<unknown>;
+/** Answers server-initiated requests such as `session/request_permission`; the answer becomes the JSON-RPC `result`. */
+export type ServerRequestHandler = (request: ServerRequest) => Promise<JsonValue>;
 
 export interface AcpClientOptions {
 	agent: Pick<AcpAgentConfig, "name" | "command" | "args" | "env" | "authMethod">;
@@ -86,7 +64,7 @@ export interface PromptRequest {
 	instance?: SessionInstance | undefined;
 }
 
-declare const sessionInstanceBrand: unique symbol;
+const sessionInstanceBrand = Symbol("SessionInstance");
 /**
  * One session of one agent process. Session ids repeat across processes (a respawned agent numbers its
  * sessions again), so an id alone can name another conversation's new session.
@@ -109,25 +87,25 @@ export class AcpRpcError extends Error {
 }
 
 /** How long the next prompt waits for a cancelled turn's final response. */
-const CANCEL_GRACE_MS = 5_000;
+const CANCEL_GRACE_MS = 5000;
 /** Default ceiling for a single NDJSON line from an agent's stdout, preventing unbounded memory growth. */
 const MAX_LINE_BYTES = 64 * 1024 * 1024;
 /** Drain timeouts in a row after which the agent process is restarted rather than given a new session. */
 const MAX_DRAIN_TIMEOUTS = 2;
 /** How long a SIGTERM'd agent gets before SIGKILL. */
-const KILL_GRACE_MS = 3_000;
+const KILL_GRACE_MS = 3000;
 const PARENT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const IS_WINDOWS = process.platform === "win32";
 /** Sent as `clientInfo`; read from package.json so it tracks releases. */
-const { name: CLIENT_NAME, version: CLIENT_VERSION } = createRequire(import.meta.url)("../package.json") as {
-	name: string;
-	version: string;
-};
+const { name: CLIENT_NAME, version: CLIENT_VERSION } = packageInfo;
 
-interface SessionState {
+/** A live session's state; the object itself is the `SessionInstance` callers compare. */
+interface SessionState extends SessionInstance {
 	config: AcpSessionConfig;
 	/** The model the session started with, before any switch. */
 	initialModel: string | undefined;
+	/** `SessionSetup.key` this session was created with; "" for a bare session. */
+	setupKey: string;
 }
 
 /** The current session of one conversation (`EnsureSessionOptions.conversation`). */
@@ -147,13 +125,12 @@ interface SessionSlot {
 
 interface Connection {
 	proc: ChildProcessWithoutNullStreams;
-	state: "starting" | "ready";
 	/** Each conversation's current session, by conversation. */
 	slots: Map<string, SessionSlot>;
 	/** Every session this process created, by session id. */
 	sessions: Map<string, SessionState>;
 	/** Slash commands the agent advertised, by session id. */
-	commands: Map<string, AcpCommand[]>;
+	commands: Map<string, Array<AcpCommand>>;
 	/** Sessions of this process that ended; their traffic is dropped or answered `cancelled`. */
 	ended: Set<string>;
 }
@@ -177,17 +154,33 @@ export interface EnsureSessionOptions {
 
 export interface SessionSetup {
 	key: string;
-	params: (info: AcpAgentInfo) => Record<string, unknown>;
+	params: (info: AcpAgentInfo) => JsonObject;
 	/** Called with the `params` result once its `session/new` returned a session id, or failed (undefined). */
-	settled?: ((params: Record<string, unknown>, sessionId: string | undefined) => void) | undefined;
+	settled?: ((params: JsonObject, sessionId: string | undefined) => void) | undefined;
 }
 
 /** The session settings Pi controls. */
 export type SessionSetting = keyof AcpSessionConfig;
 
 interface PendingRequest {
-	resolve: (result: unknown) => void;
+	resolve: (result: JsonValue) => void;
 	reject: (error: Error) => void;
+}
+
+/** A JSON-RPC 2.0 message on its way to the agent; which fields it has depends on its kind. */
+interface OutgoingMessage {
+	jsonrpc: "2.0";
+	id?: RpcId;
+	method?: string;
+	params?: unknown;
+	result?: JsonValue;
+	error?: { code: number; message: string };
+}
+
+/** A request on the wire: its id, and the response the agent will answer it with. */
+interface SentRequest {
+	id: RpcId;
+	response: Promise<JsonValue>;
 }
 
 /** A cancelled prompt waiting for its `cancelled` response. */
@@ -199,11 +192,12 @@ interface Drain {
 }
 
 const abortError = (): Error => new Error("Request was aborted");
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** Rejects as soon as `signal` aborts; the underlying work keeps running. */
 export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-	if (!signal) return promise;
+	if (!signal) {
+		return promise;
+	}
 	if (signal.aborted) {
 		// WHY: the work may already have failed (a hook that aborted the request and rejected); unobserved,
 		// its rejection would be unhandled.
@@ -236,8 +230,11 @@ function signalTree(proc: ChildProcess, signal: NodeJS.Signals): void {
 		// WHY: the group is signalled even after the leader exited, since members that ignored SIGTERM
 		// (a stdio MCP relay, a tool subprocess) outlive it; the pgid stays reserved while any member
 		// lives, and ESRCH means none does.
-		if (proc.pid !== undefined && !IS_WINDOWS) process.kill(-proc.pid, signal);
-		else if (proc.exitCode === null && proc.signalCode === null) proc.kill(signal);
+		if (proc.pid !== undefined && !IS_WINDOWS) {
+			process.kill(-proc.pid, signal);
+		} else if (proc.exitCode === null && proc.signalCode === null) {
+			proc.kill(signal);
+		}
 	} catch {
 		// Already gone.
 	}
@@ -247,7 +244,9 @@ function signalTree(proc: ChildProcess, signal: NodeJS.Signals): void {
 const running = new Set<ChildProcess>();
 
 const killRunning = (): void => {
-	for (const proc of running) signalTree(proc, "SIGTERM");
+	for (const proc of running) {
+		signalTree(proc, "SIGTERM");
+	}
 };
 
 function onParentSignal(signal: NodeJS.Signals): void {
@@ -264,16 +263,22 @@ function onParentSignal(signal: NodeJS.Signals): void {
 function setParentHooks(on: boolean): void {
 	const method = on ? "on" : "off";
 	process[method]("exit", killRunning);
-	for (const signal of PARENT_SIGNALS) process[method](signal, onParentSignal);
+	for (const signal of PARENT_SIGNALS) {
+		process[method](signal, onParentSignal);
+	}
 }
 
 function track(proc: ChildProcess): void {
-	if (running.size === 0) setParentHooks(true);
+	if (running.size === 0) {
+		setParentHooks(true);
+	}
 	running.add(proc);
 }
 
 function terminate(proc: ChildProcess): void {
-	if (running.delete(proc) && running.size === 0) setParentHooks(false);
+	if (running.delete(proc) && running.size === 0) {
+		setParentHooks(false);
+	}
 	signalTree(proc, "SIGTERM");
 	setTimeout(() => signalTree(proc, "SIGKILL"), KILL_GRACE_MS).unref();
 }
@@ -311,11 +316,6 @@ export class AcpClient {
 		this.log = options.log ?? (() => {});
 	}
 
-	get state(): AcpConnectionState {
-		if (this.disposed) return "disposed";
-		return this.conn?.state ?? "uninitialized";
-	}
-
 	/** What the agent reported in `initialize`, once the handshake completed. */
 	get info(): AcpAgentInfo | null {
 		return this.agentInfo;
@@ -323,7 +323,9 @@ export class AcpClient {
 
 	/** Spawns the agent and completes the `initialize` handshake (idempotent). */
 	ensureReady(signal?: AbortSignal): Promise<AcpAgentInfo> {
-		if (this.disposed) return Promise.reject(new Error("AcpClient was disposed"));
+		if (this.disposed) {
+			return Promise.reject(new Error("AcpClient was disposed"));
+		}
 		this.ready ??= this.handshake();
 		return abortable(this.ready, signal);
 	}
@@ -334,40 +336,54 @@ export class AcpClient {
 		let recovery = this.recoveries.get(conversation);
 		if (!recovery) {
 			const started: Promise<void> = this.recoverDrain(conversation).finally(() => {
-				if (this.recoveries.get(conversation) === started) this.recoveries.delete(conversation);
+				if (this.recoveries.get(conversation) === started) {
+					this.recoveries.delete(conversation);
+				}
 			});
 			this.recoveries.set(conversation, (recovery = started));
 		}
 		await abortable(recovery, signal);
 		const info = await this.ensureReady(signal);
 		const conn = this.conn;
-		if (!conn) throw new Error(`${this.options.agent.name} is not running`);
+		if (!conn) {
+			throw new Error(`${this.options.agent.name} is not running`);
+		}
 		let slot = conn.slots.get(conversation);
-		if (!slot) conn.slots.set(conversation, (slot = { session: null, id: undefined, key: "", used: false, replacing: false, replacement: null }));
+		if (!slot) {
+			conn.slots.set(conversation, (slot = { session: null, id: undefined, key: "", used: false, replacing: false, replacement: null }));
+		}
 		const key = setup?.key ?? "";
-		if (slot.session && setup && slot.key !== key && !slot.used) this.dropSession(conn, slot);
+		if (slot.session && setup && slot.key !== key && !slot.used) {
+			this.dropSession(conn, slot);
+		}
 		let session = slot.session;
 		if (!session) {
 			const owner = slot;
 			owner.key = key;
 			const params = setup?.params(info) ?? {};
-			const created: Promise<string> = this.newSession(conn, authenticate, params).then(
+			const created: Promise<string> = this.newSession(conn, authenticate, params, key).then(
 				(sessionId) => {
-					if (owner.replacement === created) owner.replacement = null;
-					if (owner.session === created) owner.id = sessionId;
+					if (owner.replacement === created) {
+						owner.replacement = null;
+					}
+					if (owner.session === created) {
+						owner.id = sessionId;
+					}
 					setup?.settled?.(params, sessionId);
 					return sessionId;
 				},
 				(error: unknown) => {
 					setup?.settled?.(params, undefined);
-					if (owner.session === created) owner.session = null;
+					if (owner.session === created) {
+						owner.session = null;
+					}
 					// WHY: decided here, on the shared operation, so the restart happens even when every
 					// caller waiting on this session has aborted. An agent that cannot open the session
 					// replacing a stuck one is not trusted to recover by itself.
 					if (owner.replacement === created) {
 						owner.replacement = null;
 						if (this.conn === conn && !this.disposed) {
-							this.log(`new session after a drain timeout failed (${errorText(error)}); restarting the agent`);
+							this.log(`new session after a drain timeout failed (${errorMessage(error)}); restarting the agent`);
 							this.close(conn, new Error("restarted after a drain timeout"));
 						}
 					}
@@ -385,7 +401,9 @@ export class AcpClient {
 			return await abortable(session, signal);
 		} catch (error) {
 			// The failed replacement restarted the agent; the session is retried once on the new process.
-			if (!replacement || signal?.aborted || this.disposed) throw error;
+			if (!replacement || signal?.aborted || this.disposed) {
+				throw error;
+			}
 			return this.ensureSession(options);
 		}
 	}
@@ -400,10 +418,16 @@ export class AcpClient {
 		const slot = conn?.slots.get(conversation);
 		const sessionId = await slot?.session?.catch(() => undefined);
 		const drain = sessionId === undefined ? undefined : this.drains.get(sessionId);
-		if (!conn || !slot || sessionId === undefined || !drain) return;
+		if (!conn || !slot || sessionId === undefined || !drain) {
+			return;
+		}
 		// A drain that ends in time resets the timeout streak where it settles (in `prompt`).
-		if (await drain.settled) return;
-		if (this.conn !== conn || this.drains.get(sessionId) !== drain) return;
+		if (await drain.settled) {
+			return;
+		}
+		if (this.conn !== conn || this.drains.get(sessionId) !== drain) {
+			return;
+		}
 		this.drains.delete(sessionId);
 		this.pending.get(drain.requestId)?.reject(new Error("The cancelled prompt did not end in time"));
 		this.drainTimeouts++;
@@ -430,7 +454,9 @@ export class AcpClient {
 	}
 
 	private endSession(conn: Connection, sessionId: string): void {
-		if (conn.ended.has(sessionId)) return;
+		if (conn.ended.has(sessionId)) {
+			return;
+		}
 		conn.ended.add(sessionId);
 		conn.sessions.delete(sessionId);
 		conn.commands.delete(sessionId);
@@ -443,7 +469,7 @@ export class AcpClient {
 		try {
 			this.options.onSessionEnd?.(sessionId);
 		} catch (error) {
-			this.log(`onSessionEnd failed: ${errorText(error)}`);
+			this.log(`onSessionEnd failed: ${errorMessage(error)}`);
 		}
 	}
 
@@ -452,7 +478,7 @@ export class AcpClient {
 	 * extension. `promptRequired` means no turn was running and the message
 	 * still needs a `session/prompt`.
 	 */
-	async steer(sessionId: string, prompt: unknown[], signal?: AbortSignal): Promise<"steered" | "promptRequired"> {
+	async steer(sessionId: string, prompt: Array<unknown>, signal?: AbortSignal): Promise<"steered" | "promptRequired"> {
 		const result = await abortable(
 			this.request(
 				"_session/steering",
@@ -465,19 +491,21 @@ export class AcpClient {
 	}
 
 	/** Slash commands the newest conversation's current session advertised (`available_commands_update`). */
-	async currentCommands(): Promise<AcpCommand[]> {
+	async currentCommands(): Promise<Array<AcpCommand>> {
 		const conn = this.conn;
 		for (const slot of [...(conn?.slots.values() ?? [])].reverse()) {
 			const sessionId = await slot.session?.catch(() => undefined);
 			const commands = sessionId === undefined ? undefined : conn?.commands.get(sessionId);
-			if (commands) return commands;
+			if (commands) {
+				return commands;
+			}
 		}
 		return [];
 	}
 
 	/** The current instance of the live session `sessionId`, to bind later calls to it. */
 	instance(sessionId: string): SessionInstance | undefined {
-		return this.conn?.sessions.get(sessionId) as SessionInstance | undefined;
+		return this.conn?.sessions.get(sessionId);
 	}
 
 	/** Throws when `instance` is given and the live session `sessionId` is no longer that instance. */
@@ -485,6 +513,11 @@ export class AcpClient {
 		if (instance !== undefined && this.instance(sessionId) !== instance) {
 			throw new Error(`${this.options.agent.name} session ${sessionId} ended (the agent restarted or the session was replaced)`);
 		}
+	}
+
+	/** The `SessionSetup.key` a live session was opened with, if any. */
+	sessionSetupKey(sessionId: string): string | undefined {
+		return this.conn?.sessions.get(sessionId)?.setupKey;
 	}
 
 	/** The models and reasoning levels a live session offers. */
@@ -517,7 +550,9 @@ export class AcpClient {
 		const settled = change.catch(() => {});
 		this.settingChanges.set(sessionId, settled);
 		void settled.then(() => {
-			if (this.settingChanges.get(sessionId) === settled) this.settingChanges.delete(sessionId);
+			if (this.settingChanges.get(sessionId) === settled) {
+				this.settingChanges.delete(sessionId);
+			}
 		});
 		await abortable(change, signal);
 	}
@@ -526,8 +561,12 @@ export class AcpClient {
 		this.assertInstance(sessionId, instance);
 		const session = this.conn?.sessions.get(sessionId);
 		const select = session?.config[setting];
-		if (!session || !select) throw new Error(`${this.options.agent.name} offers no ${setting} setting for this session`);
-		if (select.currentValue === value) return;
+		if (!session || !select) {
+			throw new Error(`${this.options.agent.name} offers no ${setting} setting for this session`);
+		}
+		if (select.currentValue === value) {
+			return;
+		}
 		const timeout = this.options.handshakeTimeoutMs;
 		if (select.configId === null) {
 			await this.request("session/set_model", { sessionId, modelId: value }, timeout);
@@ -547,10 +586,16 @@ export class AcpClient {
 		const unchanged = cwd === this.cwd;
 		this.cwd = cwd;
 		const conn = this.conn;
-		if (!conn) return;
+		if (!conn) {
+			return;
+		}
 		for (const [name, slot] of conn.slots) {
-			if (conversation !== undefined && name !== conversation) continue;
-			if (!unchanged || slot.used) this.dropSession(conn, slot);
+			if (conversation !== undefined && name !== conversation) {
+				continue;
+			}
+			if (!unchanged || slot.used) {
+				this.dropSession(conn, slot);
+			}
 		}
 	}
 
@@ -558,15 +603,25 @@ export class AcpClient {
 	async prompt(request: PromptRequest): Promise<PromptResult> {
 		const { sessionId, signal } = request;
 		this.assertInstance(sessionId, request.instance);
-		if (this.busy.has(sessionId)) throw new Error(`Another ${this.options.agent.name} prompt is already in flight`);
+		if (this.busy.has(sessionId)) {
+			throw new Error(`Another ${this.options.agent.name} prompt is already in flight`);
+		}
 		this.busy.add(sessionId);
-		for (const slot of this.conn?.slots.values() ?? []) if (slot.id === sessionId) slot.used = true;
+		for (const slot of this.conn?.slots.values() ?? []) {
+			if (slot.id === sessionId) {
+				slot.used = true;
+			}
+		}
 		try {
 			if (!(await this.drained(sessionId))) {
 				throw new Error(`${this.options.agent.name} session ${sessionId} is still running a cancelled prompt; open a new session`);
 			}
-			if (signal?.aborted) return { kind: "aborted" };
-			if (this.conn?.ended.has(sessionId)) throw new Error(`${this.options.agent.name} session ${sessionId} has ended`);
+			if (signal?.aborted) {
+				return { kind: "aborted" };
+			}
+			if (this.conn?.ended.has(sessionId)) {
+				throw new Error(`${this.options.agent.name} session ${sessionId} has ended`);
+			}
 			this.assertInstance(sessionId, request.instance);
 			this.turns.set(sessionId, request);
 			const { id: requestId, response } = this.send("session/prompt", request.payload);
@@ -576,19 +631,25 @@ export class AcpClient {
 				stopReason: parseStopReason(result),
 				usage: parsePromptUsage(result),
 			}));
-			if (!signal) return await finished;
+			if (!signal) {
+				return await finished;
+			}
 			return await new Promise<PromptResult>((resolve, reject) => {
 				const onAbort = () => {
 					// Resolve now so the UI unblocks; the agent replies `cancelled`
 					// later, and the next prompt waits for that (bounded).
 					this.notify("session/cancel", { sessionId });
-					if (this.turns.get(sessionId) === request) this.turns.delete(sessionId);
+					if (this.turns.get(sessionId) === request) {
+						this.turns.delete(sessionId);
+					}
 					const drain: Drain = { requestId, settled: settleWithin(response, this.options.cancelGraceMs ?? CANCEL_GRACE_MS) };
 					this.drains.set(sessionId, drain);
 					// WARN: a timed-out drain stays in `drains` (its session's traffic is still refused) until
 					// `recoverDrain` replaces the session.
 					void drain.settled.then((inTime) => {
-						if (!inTime || this.drains.get(sessionId) !== drain) return;
+						if (!inTime || this.drains.get(sessionId) !== drain) {
+							return;
+						}
 						this.drains.delete(sessionId);
 						this.drainTimeouts = 0;
 					});
@@ -599,7 +660,9 @@ export class AcpClient {
 			});
 		} finally {
 			this.busy.delete(sessionId);
-			if (this.turns.get(sessionId) === request) this.turns.delete(sessionId);
+			if (this.turns.get(sessionId) === request) {
+				this.turns.delete(sessionId);
+			}
 		}
 	}
 
@@ -611,16 +674,18 @@ export class AcpClient {
 	/** Kills the agent permanently; the client cannot be reused. */
 	dispose(): void {
 		this.disposed = true;
-		if (this.conn) this.close(this.conn, new Error("ACP client was disposed"));
+		if (this.conn) {
+			this.close(this.conn, new Error("ACP client was disposed"));
+		}
 	}
 
 	/** `session/new`, authenticating once with the configured method if the agent asks. */
-	private async newSession(conn: Connection, authenticate: boolean, extra: Record<string, unknown>): Promise<string> {
+	private async newSession(conn: Connection, authenticate: boolean, extra: JsonObject, setupKey: string): Promise<string> {
 		const create = async () => {
 			const { sessionId, config } = parseNewSessionResult(
 				await this.request("session/new", { cwd: this.cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
 			);
-			conn.sessions.set(sessionId, { config, initialModel: config.model?.currentValue });
+			conn.sessions.set(sessionId, { [sessionInstanceBrand]: true, config, initialModel: config.model?.currentValue, setupKey });
 			return sessionId;
 		};
 		try {
@@ -628,7 +693,9 @@ export class AcpClient {
 		} catch (error) {
 			const { authMethod } = this.options.agent;
 			const authRequired = error instanceof AcpRpcError && error.code === ACP_AUTH_REQUIRED;
-			if (!authRequired || !authMethod || !authenticate) throw error;
+			if (!authRequired || !authMethod || !authenticate) {
+				throw error;
+			}
 			this.log(`authenticating with method '${authMethod}'`);
 			// No timeout: methods may wait on an interactive login (e.g. a browser).
 			await this.request("authenticate", { methodId: authMethod });
@@ -656,7 +723,6 @@ export class AcpClient {
 					`${this.options.agent.name} speaks ACP v${info.protocolVersion}; ${CLIENT_NAME} supports v${ACP_PROTOCOL_VERSION}.`,
 				);
 			}
-			conn.state = "ready";
 			this.agentInfo = info;
 			return info;
 		} catch (error) {
@@ -675,7 +741,6 @@ export class AcpClient {
 		});
 		const conn: Connection = {
 			proc,
-			state: "starting",
 			slots: new Map(),
 			sessions: new Map(),
 			commands: new Map(),
@@ -689,45 +754,19 @@ export class AcpClient {
 		// Always drained, so a chatty agent never blocks on a full stderr pipe.
 		proc.stderr.on("data", (chunk: Buffer) => this.log(`agent stderr: ${chunk.toString().trimEnd()}`));
 		const maxLineBytes = this.options.maxLineBytes ?? MAX_LINE_BYTES;
-		let pendingChunks: Buffer[] = [];
-		let pendingBytes = 0;
-		const deliverLine = (raw: Buffer): void => {
-			if (this.conn !== conn) return;
-			const trimmed = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
-			try {
-				this.handleLine(conn, trimmed.toString("utf8"));
-			} catch (error) {
-				this.log(`line handler failed: ${String(error)}`);
-			}
-		};
-		proc.stdout.on("data", (chunk: Buffer) => {
-			let start = 0;
-			while (this.conn === conn) {
-				const newline = chunk.indexOf(0x0a, start);
-				const end = newline === -1 ? chunk.length : newline;
-				pendingBytes += end - start;
-				if (pendingBytes > maxLineBytes) {
-					pendingChunks = [];
-					pendingBytes = 0;
-					this.close(conn, new Error(`${agent.name} sent a line exceeding the ${maxLineBytes}-byte limit`));
-					return;
+		readLines(
+			proc.stdout,
+			() => maxLineBytes,
+			(line) => {
+				try {
+					this.handleLine(conn, line);
+				} catch (error) {
+					this.log(`line handler failed: ${String(error)}`);
 				}
-				pendingChunks.push(chunk.subarray(start, end));
-				if (newline === -1) return;
-				const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
-				pendingChunks = [];
-				pendingBytes = 0;
-				start = newline + 1;
-				deliverLine(line);
-			}
-		});
-		proc.stdout.on("end", () => {
-			if (this.conn !== conn || pendingBytes === 0) return;
-			const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
-			pendingChunks = [];
-			pendingBytes = 0;
-			deliverLine(line);
-		});
+			},
+			(cap) => this.close(conn, new Error(`${agent.name} sent a line exceeding the ${cap}-byte limit`)),
+			{ active: () => this.conn === conn, flushOnEnd: true },
+		);
 		proc.on("error", (error: NodeJS.ErrnoException) => {
 			this.close(
 				conn,
@@ -746,20 +785,29 @@ export class AcpClient {
 
 	/** Tears down `conn` if it is still current; events from older processes are ignored. */
 	private close(conn: Connection, reason: Error): void {
-		if (this.conn !== conn) return;
+		if (this.conn !== conn) {
+			return;
+		}
 		this.log(`closing connection: ${reason.message}`);
 		this.conn = null;
 		this.ready = null;
 		this.drainTimeouts = 0;
-		for (const sessionId of [...conn.sessions.keys()]) this.endSession(conn, sessionId);
+		// Copies: each loop body deletes from the collection it walks.
+		for (const sessionId of Array.from(conn.sessions.keys())) {
+			this.endSession(conn, sessionId);
+		}
 		this.drains.clear();
-		for (const entry of [...this.pending.values()]) entry.reject(reason);
+		for (const entry of Array.from(this.pending.values())) {
+			entry.reject(reason);
+		}
 		terminate(conn.proc);
 	}
 
-	private write(message: object, conn: Connection | null = this.conn): boolean {
+	private write(message: OutgoingMessage, conn: Connection | null = this.conn): boolean {
 		const stdin = conn?.proc.stdin;
-		if (!stdin?.writable) return false;
+		if (!stdin?.writable) {
+			return false;
+		}
 		stdin.write(`${JSON.stringify(message)}\n`);
 		return true;
 	}
@@ -768,13 +816,13 @@ export class AcpClient {
 		this.write({ jsonrpc: "2.0", method, params });
 	}
 
-	private request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+	private request(method: string, params: unknown, timeoutMs?: number): Promise<JsonValue> {
 		return this.send(method, params, timeoutMs).response;
 	}
 
-	private send(method: string, params: unknown, timeoutMs?: number): { id: RpcId; response: Promise<unknown> } {
+	private send(method: string, params: unknown, timeoutMs?: number): SentRequest {
 		const id = this.nextId++;
-		const response = new Promise<unknown>((resolve, reject) => {
+		const response = new Promise<JsonValue>((resolve, reject) => {
 			let timer: NodeJS.Timeout | undefined;
 			const settle = () => {
 				this.pending.delete(id);
@@ -802,7 +850,9 @@ export class AcpClient {
 	}
 
 	private handleLine(conn: Connection, line: string): void {
-		if (!line.trim()) return;
+		if (!line.trim()) {
+			return;
+		}
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
@@ -818,37 +868,55 @@ export class AcpClient {
 		if (message.kind === "request") {
 			void this.answerServerRequest(conn, message.id, message.method, message.params);
 		} else if (message.kind === "notification") {
-			if (message.method === "session/update") this.dispatchUpdate(message.params);
+			if (message.method === "session/update") {
+				this.dispatchUpdate(message.params);
+			}
 		} else {
 			const entry = this.pending.get(message.id);
 			const { outcome } = message;
-			if (!entry) this.log(`response for unknown request id ${message.id}`);
-			else if (outcome.ok) entry.resolve(outcome.result);
-			else entry.reject(new AcpRpcError(outcome.error.message, outcome.error.code));
+			if (!entry) {
+				this.log(`response for unknown request id ${message.id}`);
+			} else if (outcome.ok) {
+				entry.resolve(outcome.result);
+			} else {
+				entry.reject(new AcpRpcError(outcome.error.message, outcome.error.code));
+			}
 		}
 	}
 
 	private dispatchUpdate(params: unknown): void {
 		// Settings and commands can change outside a turn (e.g. the agent's own `/model`).
-		if (!isRecord(params) || typeof params.sessionId !== "string") return;
+		if (!isRecord(params) || typeof params.sessionId !== "string") {
+			return;
+		}
 		const { sessionId } = params;
 		const conn = this.conn;
-		if (conn?.ended.has(sessionId)) return;
+		if (conn?.ended.has(sessionId)) {
+			return;
+		}
 		if (conn) {
 			const session = conn.sessions.get(sessionId);
 			const config = session && parseConfigOptionUpdate(params, session.config);
-			if (session && config) session.config = config;
+			if (session && config) {
+				session.config = config;
+			}
 			// WHY: a draining prompt's command list is late output of a cancelled turn, so it must not
 			// replace the one the next prompt sees. Config updates are still taken: they report the
 			// agent's actual settings, which the next prompt re-applies anyway.
 			const commands = this.drains.has(sessionId) ? null : parseAvailableCommands(params);
-			if (commands) conn.commands.set(sessionId, commands);
+			if (commands) {
+				conn.commands.set(sessionId, commands);
+			}
 		}
 		const turn = this.turns.get(sessionId);
-		if (!turn) return;
+		if (!turn) {
+			return;
+		}
 		turn.onRawUpdate?.(params);
 		const update = parseSessionUpdate(params);
-		if (update) turn.onUpdate(update);
+		if (update) {
+			turn.onUpdate(update);
+		}
 	}
 
 	private async answerServerRequest(conn: Connection, id: RpcId, method: string, params: unknown): Promise<void> {
@@ -859,11 +927,13 @@ export class AcpClient {
 		// session has no prompt Pi could approve anything for.
 		const usable = (): boolean =>
 			sessionId !== undefined && this.conn === conn && conn.sessions.has(sessionId) && !this.drains.has(sessionId);
-		const cancelled = { jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } };
+		const cancelled: OutgoingMessage = { jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } };
 		// WARN: replies go to the connection the request came on, never `this.conn`: a restart while the
 		// policy waits would otherwise hand this id to the new process, where it can match its own request.
-		const reply = (message: object): void => {
-			if (this.conn !== conn) return;
+		const reply = (message: OutgoingMessage): void => {
+			if (this.conn !== conn) {
+				return;
+			}
 			this.write(permission && !usable() ? cancelled : message, conn);
 		};
 		if (permission && !usable()) {
@@ -886,7 +956,7 @@ export class AcpClient {
 				id,
 				error: {
 					code: error instanceof AcpRpcError ? error.code : RPC_INTERNAL_ERROR,
-					message: error instanceof Error ? error.message : String(error),
+					message: errorMessage(error),
 				},
 			});
 		}

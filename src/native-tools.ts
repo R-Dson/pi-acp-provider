@@ -13,10 +13,12 @@
  * Later reports of the call are not shown; the stored result says it was still running.
  */
 
-import { generateDiffString, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { generateDiffString, renderDiff } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isFinalStatus, isRecord, type AcpToolContent, type AcpToolDiff, type AcpToolLocation, type ToolCallStatus } from "./acp.ts";
+import { isFinalStatus, isRecord } from "./acp.ts";
+import type { AcpToolContent, AcpToolDiff, AcpToolLocation, ToolCallStatus } from "./acp.ts";
 
 export const ACP_TOOL_NAME = "acp_tool";
 
@@ -25,15 +27,14 @@ export interface AcpToolArgs {
 	agent: string;
 	title: string;
 	kind?: string;
-	locations?: AcpToolLocation[];
+	locations?: Array<AcpToolLocation>;
 	input?: unknown;
 }
 
 export type AcpToolDetails = {
 	status: ToolCallStatus | "unknown";
-	diffs: { path: string; diff: string; created: boolean }[];
+	diffs: Array<{ path: string; diff: string; created: boolean }>;
 	output: string;
-	terminals: string[];
 	/** The row was ended before the agent finished the call, so Pi could run one of its own tools. */
 	handedOff?: true;
 };
@@ -99,21 +100,21 @@ const USERINFO_PASSWORD = /[^@\s/]+/y;
  * outer value's closing quote is looked for again. A single forward scan, so it stays linear.
  */
 function quotedEnd(text: string, open: number): number {
-	const quotes = [text[open]!];
+	const quotes = [text.charAt(open)];
 	for (let index = open + 1; index < text.length; index++) {
 		const char = text[index];
 		if (char === "\\") {
 			index++;
 			continue;
 		}
-		if (char !== '"' && char !== "'") continue;
+		if (char !== '"' && char !== "'") {continue;}
 		OPENS_CREDENTIAL.lastIndex = index;
 		const innermost = quotes.at(-1);
 		if (OPENS_CREDENTIAL.test(text)) {
-			if (char !== innermost) quotes.push(char);
+			if (char !== innermost) {quotes.push(char);}
 		} else if (char === innermost) {
 			quotes.pop();
-			if (quotes.length === 0) return index;
+			if (quotes.length === 0) {return index;}
 		}
 	}
 	return -1;
@@ -125,8 +126,8 @@ const WORD_CHAR = /[\p{L}\p{M}\p{N}_]/u;
 /** Index of the next unescaped quote after `open` of the same style, or -1 when none follows. */
 function nextQuote(text: string, open: number): number {
 	for (let index = open + 1; index < text.length; index++) {
-		if (text[index] === "\\") index++;
-		else if (text[index] === text[open]) return index;
+		if (text[index] === "\\") {index++;}
+		else if (text[index] === text[open]) {return index;}
 	}
 	return -1;
 }
@@ -141,10 +142,10 @@ const QUOTED_START = /[\p{L}\p{M}\p{N}_$/~-]/u;
  */
 function pairedOnLine(text: string, at: number): boolean {
 	for (let index = at + 1; index < text.length; index++) {
-		const char = text[index]!;
-		if (char === "\\") index++;
-		if (text[index] === "\n" || text[index] === "\r") return false;
-		if (char !== "\\" && char === text[at]) return true;
+		const char = text.charAt(index);
+		if (char === "\\") {index++;}
+		if (text[index] === "\n" || text[index] === "\r") {return false;}
+		if (char !== "\\" && char === text[at]) {return true;}
 	}
 	return false;
 }
@@ -177,23 +178,23 @@ function canClose(text: string, at: number): boolean {
 function headerEnd(text: string, from: number, cut: boolean): number {
 	let index = from;
 	while (index < text.length && text[index] !== "\n" && text[index] !== "\r") {
-		const char = text[index]!;
+		const char = text.charAt(index);
 		if (char !== '"' && char !== "'") {
 			index++;
 			continue;
 		}
-		if (index === from || !WORD_CHAR.test(text[index - 1]!)) {
+		if (index === from || !WORD_CHAR.test(text.charAt(index - 1))) {
 			const close = quotedEnd(text, index);
-			if (close === -1) return text.length;
+			if (close === -1) {return text.length;}
 			index = close + 1;
 			continue;
 		}
 		const close = nextQuote(text, index);
 		if (close === -1) {
-			if (cut) return text.length;
+			if (cut) {return text.length;}
 			index++;
-		} else if (canClose(text, close)) index = close + 1;
-		else index++;
+		} else if (canClose(text, close)) {index = close + 1;}
+		else {index++;}
 	}
 	return index;
 }
@@ -219,18 +220,18 @@ function stickyEnd(pattern: RegExp, text: string, from: number): number | undefi
  */
 function tokenEnd(text: string, from: number): number {
 	const end = stickyEnd(BEARER_TOKEN, text, from);
-	if (end === undefined) return from;
+	if (end === undefined) {return from;}
 	let leading = true;
 	for (let index = from; index < end; index++) {
-		if (index > from && text[index - 1] !== "-") leading = false;
+		if (index > from && text[index - 1] !== "-") {leading = false;}
 		CREDENTIAL_AT.lastIndex = index;
 		const start = CREDENTIAL_AT.exec(text);
-		if (!start) continue;
+		if (!start) {continue;}
 		const valueStart = index + start[0].length;
 		const value = text[valueStart] ?? "";
-		if (!VALUE_AT.test(value)) continue;
-		const spacedBare = /\s/.test(text[valueStart - 1]!) && value !== '"' && value !== "'";
-		if (spacedBare && !leading) continue;
+		if (!VALUE_AT.test(value)) {continue;}
+		const spacedBare = /\s/.test(text.charAt(valueStart - 1)) && value !== '"' && value !== "'";
+		if (spacedBare && !leading) {continue;}
 		// WARN: a word that starts another credential (`token=` then `Cookie: x` on the next line) is left to the
 		// main scan, which redacts that credential's value; taking it as this token's would leave the value visible.
 		const separate = stickyEnd(SCHEME, text, valueStart) !== undefined || stickyEnd(CREDENTIAL_AT, text, valueStart) !== undefined;
@@ -249,10 +250,10 @@ function tokenEnd(text: string, from: number): number {
 function schemeEnd(text: string, from: number): number | undefined {
 	SCHEME.lastIndex = from;
 	const scheme = SCHEME.exec(text);
-	if (!scheme) return undefined;
+	if (!scheme) {return undefined;}
 	const tokenStart = from + scheme[0].length;
 	const end = tokenEnd(text, tokenStart);
-	return end === tokenStart ? from + scheme[1]!.length : end;
+	return end === tokenStart ? from + (scheme[1] ?? "").length : end;
 }
 
 /**
@@ -279,18 +280,18 @@ function redact(text: string, cut: boolean): string {
 		if (groups.quotedHeader !== undefined) {
 			const close = quotedEnd(text, match.index);
 			end = close === -1 ? text.length : close;
-		} else if (groups.header !== undefined) end = headerEnd(text, valueStart, cut);
+		} else if (groups.header !== undefined) {end = headerEnd(text, valueStart, cut);}
 		else if (groups.bearer !== undefined) {
 			const token = tokenEnd(text, valueStart);
 			end = token === valueStart ? undefined : token;
 		}
-		else if (groups.userinfo !== undefined) end = stickyEnd(USERINFO_PASSWORD, text, valueStart);
+		else if (groups.userinfo !== undefined) {end = stickyEnd(USERINFO_PASSWORD, text, valueStart);}
 		// WHY: an assignment with no value before a line break (`password=` then `Cookie: ...`) must not take the
 		// next line's credential start as its bare value, which would leave that credential's value exposed.
-		else if (/[\r\n]/.test(match[0]) && stickyEnd(CREDENTIAL_AT, text, valueStart) !== undefined) end = undefined;
+		else if (/[\r\n]/.test(match[0]) && stickyEnd(CREDENTIAL_AT, text, valueStart) !== undefined) {end = undefined;}
 		else {
 			const quote = text[valueStart];
-			if (quote !== '"' && quote !== "'") end = schemeEnd(text, valueStart) ?? stickyEnd(BARE_VALUE, text, valueStart);
+			if (quote !== '"' && quote !== "'") {end = schemeEnd(text, valueStart) ?? stickyEnd(BARE_VALUE, text, valueStart);}
 			else {
 				const close = quotedEnd(text, valueStart);
 				end = close === -1 ? text.length : close + 1;
@@ -319,10 +320,10 @@ const CUT_USERINFO = /^\/\/[^/\s:@]+:(?=[^@\s/]+$)/;
 function cutTitle(text: string, length: number): string {
 	let end = length;
 	const last = text.charCodeAt(end - 1);
-	if (last >= 0xd800 && last <= 0xdbff) end--;
+	if (last >= 0xd8_00 && last <= 0xdb_ff) {end--;}
 	const kept = text.slice(0, end);
 	const authority = kept.lastIndexOf("//");
-	if (authority === -1) return kept;
+	if (authority === -1) {return kept;}
 	const userinfo = CUT_USERINFO.exec(kept.slice(authority));
 	return userinfo ? kept.slice(0, authority + userinfo[0].length) + REDACTED : kept;
 }
@@ -341,17 +342,22 @@ export function redactTitle(title: string): string {
  * WHY: Pi saves tool-call arguments in its session file, and agent tool inputs (shell commands, env)
  * often carry tokens; the row only needs the input to show it expanded.
  */
-export function compactInput(rawInput: unknown): unknown {
-	if (rawInput === undefined) return undefined;
+export function compactInput<T>(rawInput: T): T | undefined {
+	if (rawInput === undefined) {
+		return undefined;
+	}
 	try {
 		// WHY: an input too large to keep is dropped before redaction, so a huge input costs no regex time.
 		const plain = JSON.stringify(rawInput);
-		if (plain === undefined || plain.length > MAX_INPUT_CHARS) return undefined;
+		if (plain === undefined || plain.length > MAX_INPUT_CHARS) {return undefined;}
 		const json = JSON.stringify(rawInput, (key, value: unknown) => {
-			if (key && SECRET_KEY.test(key) && value !== null && value !== undefined && value !== "") return REDACTED;
+			if (key && SECRET_KEY.test(key) && value !== null && value !== undefined && value !== "") {return REDACTED;}
 			return typeof value === "string" ? redactSecrets(value) : value;
 		});
-		return json !== undefined && json.length <= MAX_INPUT_CHARS ? JSON.parse(json) : undefined;
+		if (json === undefined || json.length > MAX_INPUT_CHARS) {return undefined;}
+		// WHY: the round trip is the identity on the redacted value.
+		// oxlint-disable-next-line typescript/no-unsafe-type-assertion
+		return JSON.parse(json) as T;
 	} catch {
 		return undefined;
 	}
@@ -366,41 +372,47 @@ function formatJson(value: unknown): string {
 	}
 }
 
-function contentBlocksText(items: readonly unknown[]): string {
-	const texts: string[] = [];
-	for (const item of items) {
-		if (!isRecord(item)) continue;
-		if (item.type === "text" && typeof item.text === "string" && item.text) {
-			texts.push(item.text);
-		} else if (item.type === "content" && isRecord(item.content) && item.content.type === "text" && typeof item.content.text === "string" && item.content.text) {
-			texts.push(item.content.text);
-		}
-	}
-	return texts.join("\n");
+function contentBlocksText(items: ReadonlyArray<unknown>): string {
+	return items
+		.flatMap((item) => {
+			const block = isRecord(item) && item.type === "content" ? item.content : item;
+			return isRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [];
+		})
+		.join("\n");
 }
 
 function rawOutputText(rawOutput: unknown): string {
-	if (rawOutput === undefined || rawOutput === null) return "";
-	if (typeof rawOutput === "string") return rawOutput;
-	if (typeof rawOutput === "number" || typeof rawOutput === "boolean") return String(rawOutput);
+	if (rawOutput === undefined || rawOutput === null) {
+		return "";
+	}
+	if (typeof rawOutput === "string" || typeof rawOutput === "number" || typeof rawOutput === "boolean") {
+		return String(rawOutput);
+	}
 	if (Array.isArray(rawOutput)) {
-		if (rawOutput.length === 0) return "";
-		return contentBlocksText(rawOutput) || formatJson(rawOutput);
+		return rawOutput.length === 0 ? "" : contentBlocksText(rawOutput) || formatJson(rawOutput);
 	}
-	if (isRecord(rawOutput)) {
-		if (typeof rawOutput.output === "string") return rawOutput.output;
-		if (typeof rawOutput.text === "string") return rawOutput.text;
-		if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
-			return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
-		}
-		if (typeof rawOutput.content === "string") return rawOutput.content;
-		if (Array.isArray(rawOutput.content)) {
-			const text = contentBlocksText(rawOutput.content);
-			if (text) return text;
-		}
-		if (Object.keys(rawOutput).length > 0) return formatJson(rawOutput);
+	if (!isRecord(rawOutput)) {
+		return "";
 	}
-	return "";
+	if (typeof rawOutput.output === "string") {
+		return rawOutput.output;
+	}
+	if (typeof rawOutput.text === "string") {
+		return rawOutput.text;
+	}
+	if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
+		return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
+	}
+	if (typeof rawOutput.content === "string") {
+		return rawOutput.content;
+	}
+	if (Array.isArray(rawOutput.content)) {
+		const text = contentBlocksText(rawOutput.content);
+		if (text) {
+			return text;
+		}
+	}
+	return Object.keys(rawOutput).length > 0 ? formatJson(rawOutput) : "";
 }
 
 function cap(text: string): string {
@@ -419,8 +431,7 @@ export function toToolResult(state: AcpToolState, partial = false) {
 		status: state.status ?? "unknown",
 		diffs: state.content.diffs.map(toDetailDiff),
 		output,
-		terminals: state.content.terminals,
-		...(stillRunning ? { handedOff: true as const } : {}),
+		...(stillRunning && { handedOff: true as const }),
 	};
 	const lines = [
 		...state.content.diffs.map((diff) => `${diff.oldText === null ? "created" : "edited"} ${diff.path}`),
@@ -429,7 +440,7 @@ export function toToolResult(state: AcpToolState, partial = false) {
 	];
 	const failed = !partial && state.status === "failed";
 	const text = lines.join("\n") || (failed ? "The agent reported this tool call as failed." : "Done.");
-	return { content: [{ type: "text" as const, text }], details, ...(failed ? { isError: true } : {}) };
+	return { content: [{ type: "text" as const, text }], details, ...(failed && { isError: true }) };
 }
 
 const HANDED_OFF_NOTE = "[The agent was still running this tool call when Pi took over to run one of its own tools; this is its output so far.]";
@@ -438,7 +449,9 @@ type Theme = Parameters<NonNullable<ToolDefinition["renderCall"]>>[1];
 
 function clip(text: string, expanded: boolean, theme: Theme): string {
 	const lines = text.split("\n");
-	if (expanded || lines.length <= COLLAPSED_LINES) return text;
+	if (expanded || lines.length <= COLLAPSED_LINES) {
+		return text;
+	}
 	const hidden = lines.length - COLLAPSED_LINES;
 	return `${lines.slice(0, COLLAPSED_LINES).join("\n")}\n${theme.fg("muted", `… ${hidden} more lines (expand to see all)`)}`;
 }
@@ -455,28 +468,44 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			return toToolResult(final);
 		},
 		renderCall(rawArgs, theme, context) {
+			// The stored arguments of a mirror call, which `LiveTurn` wrote in this tool's shape.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion
 			const args = rawArgs as AcpToolArgs;
 			const kind = args.kind && args.kind !== "other" ? theme.fg("muted", `${args.kind} `) : "";
 			let text = `${kind}${theme.fg("toolTitle", theme.bold(args.title || "tool"))}`;
 			const paths = (args.locations ?? []).map((location) => (location.line ? `${location.path}:${location.line}` : location.path));
 			const shownPaths = paths.filter((path) => !args.title?.includes(path));
-			if (shownPaths.length > 0) text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
-				if (context.expanded && args.input !== undefined) {
-					text += `\n${theme.fg("muted", formatJson(args.input))}`;
-				}
+			if (shownPaths.length > 0) {
+				text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
+			}
+			if (context.expanded && args.input !== undefined) {
+				text += `\n${theme.fg("muted", formatJson(args.input))}`;
+			}
 			return new Text(text, 0, 0);
 		},
 		renderResult(result, { expanded, isPartial }, theme) {
+			// `details` is what `toToolResult` returned for this call.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion
 			const details = result.details as AcpToolDetails | undefined;
-			if (!details) return new Text("", 0, 0);
-			const parts: string[] = [];
+			if (!details) {
+				return new Text("", 0, 0);
+			}
+			const parts: Array<string> = [];
 			for (const diff of details.diffs) {
 				parts.push(theme.fg("muted", `${diff.created ? "created" : "edited"} ${diff.path}`));
-				if (diff.diff) parts.push(clip(renderDiff(diff.diff), expanded, theme));
+				if (diff.diff) {
+					parts.push(clip(renderDiff(diff.diff), expanded, theme));
+				}
 			}
-			if (details.output) parts.push(theme.fg("toolOutput", clip(details.output.trimEnd(), expanded, theme)));
-			if (!isPartial && details.status === "failed" && parts.length === 0) parts.push(theme.fg("error", "failed"));
-			if (!isPartial && details.handedOff) parts.push(theme.fg("muted", "(still running when Pi took over)"));
+			if (details.output) {
+				parts.push(theme.fg("toolOutput", clip(details.output.trimEnd(), expanded, theme)));
+			}
+			if (!isPartial && details.status === "failed" && parts.length === 0) {
+				parts.push(theme.fg("error", "failed"));
+			}
+			if (!isPartial && details.handedOff) {
+				parts.push(theme.fg("muted", "(still running when Pi took over)"));
+			}
 			return new Text(parts.join("\n"), 0, 0);
 		},
 	};

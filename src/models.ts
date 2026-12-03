@@ -8,15 +8,16 @@ import type {
 	ThinkingLevelMap,
 } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance } from "./acp-client.ts";
-import { errorMessage, isRecord, type AcpSelect, type AcpSessionConfig } from "./acp.ts";
-import type { AcpAgentConfig, AcpProviderConfig } from "./config.ts";
+import { errorMessage, isRecord } from "./acp.ts";
+import type { AcpSelect, AcpSessionConfig } from "./acp.ts";
+import type { AcpAgentConfig } from "./config.ts";
 
 export const ACP_PROVIDER_ID = "acp";
 const ACP_API = "acp";
 
 /** Until the agent reports its window in `usage_update.size`. */
 const DEFAULT_CONTEXT_WINDOW = 128_000;
-const PI_THINKING_LEVELS: readonly ModelThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const PI_THINKING_LEVELS: ReadonlyArray<ModelThinkingLevel> = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** Agent values that also mean "off". */
 const OFF_ALIASES = ["off", "none", "disabled"];
 /**
@@ -33,7 +34,7 @@ const MAX_PROBED_MODELS = 12;
  * (case-insensitive); levels the agent lacks are marked unsupported.
  */
 function thinkingLevelMap(thoughtLevel: AcpSelect): ThinkingLevelMap {
-	const find = (names: string[]) =>
+	const find = (names: Array<string>) =>
 		thoughtLevel.choices.find((choice) => names.includes(choice.value.toLowerCase()))?.value ?? null;
 	return Object.fromEntries(
 		PI_THINKING_LEVELS.map((level) => [level, find(level === "off" ? OFF_ALIASES : [level])]),
@@ -48,13 +49,16 @@ function toModel(agentId: string, id: string, name: string, thinking: ThinkingLe
 		provider: ACP_PROVIDER_ID,
 		baseUrl: `stdio://${agentId}`, // Unused: the transport is a child process.
 		reasoning: thinking !== undefined,
-		...(thinking ? { thinkingLevelMap: thinking } : {}),
+		...(thinking && { thinkingLevelMap: thinking }),
 		input: ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: DEFAULT_CONTEXT_WINDOW,
 		maxTokens: 16_384,
 	};
 }
+
+/** The thinking levels `thoughtLevel` selects, or none when it does not select any. */
+const toMap = (select: AcpSelect | undefined): ThinkingLevelMap | undefined => (select ? thinkingLevelMap(select) : undefined);
 
 /**
  * The agent's default model, then one model per model its session offers. The default model takes
@@ -66,8 +70,7 @@ function agentModels(
 	config: AcpSessionConfig | undefined,
 	perModel: ReadonlyMap<string, AcpSelect | undefined>,
 	initialThought: AcpSelect | undefined,
-): Model<typeof ACP_API>[] {
-	const toMap = (select: AcpSelect | undefined) => select && thinkingLevelMap(select);
+): Array<Model<typeof ACP_API>> {
 	return [
 		toModel(agent.id, agent.id, agent.name, toMap(initialThought)),
 		...(config?.model?.choices ?? []).map((choice) =>
@@ -84,12 +87,19 @@ function agentModels(
 /** Splits `<agent id>/<model id>`; a bare agent id selects the agent's default model. */
 export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentConfig>) {
 	const agent = agents.get(id);
-	if (agent) return { agent, modelId: undefined };
+	if (agent) {
+		return { agent, modelId: undefined };
+	}
 	const slash = id.indexOf("/");
-	if (slash < 0) return undefined;
+	if (slash < 0) {
+		return undefined;
+	}
 	const owner = agents.get(id.slice(0, slash));
 	return owner ? { agent: owner, modelId: id.slice(slash + 1) } : undefined;
 }
+
+/** Whether `longer` is `shorter` with one or more whole leading provider prefixes added. */
+const extends_ = (longer: string, shorter: string): boolean => longer.endsWith(`/${shorter}`);
 
 /**
  * The offered model `modelId` names: an exact match, else the only choice that is `modelId` with whole
@@ -97,11 +107,10 @@ export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentCon
  * Undefined when none or several qualify.
  */
 export function resolveModelChoice(select: AcpSelect, modelId: string): string | undefined {
-	if (select.choices.some((choice) => choice.value === modelId)) return modelId;
+	if (select.choices.some((choice) => choice.value === modelId)) {return modelId;}
 	// WHY: agents rename models by adding or dropping a provider prefix between releases, which would
 	// otherwise strand a persisted Pi model id. A match may only add or drop prefixes, never replace one,
 	// so it cannot change the upstream provider; when several qualify, guessing one could, so that fails.
-	const extends_ = (longer: string, shorter: string) => longer.endsWith(`/${shorter}`);
 	const matches = select.choices.filter((choice) => extends_(choice.value, modelId) || extends_(modelId, choice.value));
 	return matches.length === 1 ? matches[0]?.value : undefined;
 }
@@ -111,7 +120,7 @@ export function resolveModelChoice(select: AcpSelect, modelId: string): string |
  * WHY: Pi reads these before any refresh can fix the list, so a record missing one is skipped.
  */
 export function isStoredModel(model: unknown): model is Model<Api> {
-	if (!isRecord(model)) return false;
+	if (!isRecord(model)) {return false;}
 	const strings = ["id", "name", "api", "baseUrl"].every((key) => typeof model[key] === "string");
 	const numbers = ["contextWindow", "maxTokens"].every((key) => typeof model[key] === "number" && Number.isFinite(model[key]));
 	const cost = model.cost;
@@ -136,14 +145,20 @@ class ReportedWindows extends Map<string, number> {
 	}
 }
 
-export function createModelCatalog(
-	options: { config: AcpProviderConfig; storedModels?: readonly Model<Api>[] | undefined },
-	agents: ReadonlyMap<string, AcpAgentConfig>,
-	getClient: (agent: AcpAgentConfig) => AcpClient,
-	log: ((message: string) => void) | undefined,
-) {
+export function createModelCatalog({
+	storedModels,
+	agents,
+	getClient,
+	log,
+}: {
+	/** The `acp` catalogue Pi persisted, seeded before the first discovery; none when unknown. */
+	storedModels?: ReadonlyArray<Model<Api>> | undefined;
+	agents: ReadonlyMap<string, AcpAgentConfig>;
+	getClient: (agent: AcpAgentConfig) => AcpClient;
+	log: ((message: string) => void) | undefined;
+}) {
 	/** Each agent's models from discovery (or the persisted catalog); default model only until then. */
-	const discovered = new Map<string, Model<Api>[]>();
+	const discovered = new Map<string, Array<Model<Api>>>();
 	/** The context window each model's agent last reported in `usage_update.size`, by Pi model id. */
 	const reportedWindows = new ReportedWindows();
 	/**
@@ -159,7 +174,7 @@ export function createModelCatalog(
 	 * catalogue's provisional state, a newer one would treat its stale lists as established and persist them.
 	 */
 	interface CatalogueStage {
-		discovered: Map<string, Model<Api>[]>;
+		discovered: Map<string, Array<Model<Api>>>;
 		provisional: Set<string>;
 		/** Whether the windows still only from the startup catalogue are dropped. */
 		dropSeeded: boolean;
@@ -172,59 +187,59 @@ export function createModelCatalog(
 		(stage.dropSeeded && reportedWindows.seeded.has(id) ? undefined : reportedWindows.get(id)) ?? stage.windows.get(id);
 	function install(stage: CatalogueStage): void {
 		if (stage.dropSeeded) {
-			for (const id of reportedWindows.seeded) reportedWindows.delete(id);
+			for (const id of reportedWindows.seeded) {reportedWindows.delete(id);}
 			reportedWindows.seeded.clear();
 		}
-		for (const [id, window] of stage.windows) if (!reportedWindows.has(id)) reportedWindows.set(id, window);
+		for (const [id, window] of stage.windows) {if (!reportedWindows.has(id)) {reportedWindows.set(id, window);}}
 		discovered.clear();
-		for (const [owner, list] of stage.discovered) discovered.set(owner, list);
+		for (const [owner, list] of stage.discovered) {discovered.set(owner, list);}
 		provisional.clear();
-		for (const owner of stage.provisional) provisional.add(owner);
+		for (const owner of stage.provisional) {provisional.add(owner);}
 	}
 
 	/** Stages persisted models for agents not yet discovered in this process (or only from the startup copy). */
-	function restore(storedModels: readonly unknown[], stage: CatalogueStage, startup = false): void {
+	function restore(storedModels: ReadonlyArray<unknown>, stage: CatalogueStage, startup = false): void {
 		// Windows a turn reported since startup are not in `seeded`, so they stay.
-		if (!startup) stage.dropSeeded = true;
-		const restored = new Map<string, Model<Api>[]>();
+		if (!startup) {stage.dropSeeded = true;}
+		const restored = new Map<string, Array<Model<Api>>>();
 		for (const model of storedModels) {
 			// WHY: Pi lists these records as they are, so one missing a field Pi reads (`input`) would crash listing.
-			if (!isStoredModel(model)) continue;
+			if (!isStoredModel(model)) {continue;}
 			const owner = parseModelId(model.id, agents)?.agent.id;
-			if (!owner) continue;
+			if (!owner) {continue;}
 			const stored: unknown = model.contextWindow;
 			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
 			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
 			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
 			if (window !== DEFAULT_CONTEXT_WINDOW && stagedWindow(stage, model.id) === undefined) {
-				if (startup) reportedWindows.seed(model.id, window);
-				else stage.windows.set(model.id, window);
+				if (startup) {reportedWindows.seed(model.id, window);}
+				else {stage.windows.set(model.id, window);}
 			}
-			if (stage.discovered.has(owner) && !(!startup && stage.provisional.has(owner))) continue;
+			if (stage.discovered.has(owner) && !(!startup && stage.provisional.has(owner))) {continue;}
 			const list = restored.get(owner) ?? [];
 			list.push({ ...model, contextWindow: window });
 			restored.set(owner, list);
 		}
 		for (const [owner, list] of restored) {
 			stage.discovered.set(owner, list);
-			if (startup) stage.provisional.add(owner);
-			else stage.provisional.delete(owner);
+			if (startup) {stage.provisional.add(owner);}
+			else {stage.provisional.delete(owner);}
 		}
-		if (startup) return;
+		if (startup) {return;}
 		// Agents the newer catalogue no longer lists fall back to their default model until discovered.
-		for (const owner of stage.provisional) stage.discovered.delete(owner);
+		for (const owner of stage.provisional) {stage.discovered.delete(owner);}
 		stage.provisional.clear();
 	}
-	if (options.storedModels) {
+	if (storedModels) {
 		const startup = newStage();
-		restore(options.storedModels, startup, true);
+		restore(storedModels, startup, true);
 		install(startup);
 	}
 	// WARN: Pi reads `contextWindow` from the selected model and replaces that only on model selection or
 	// provider registration, so a reported size takes effect when the catalogue is next published, not mid-session.
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
 	const buildModels = (stage: CatalogueStage) =>
-		options.config.agents.flatMap((agent) =>
+		[...agents.values()].flatMap((agent) =>
 			(stage.discovered.get(agent.id) ?? agentModels(agent, undefined, new Map(), undefined)).map((model) => {
 				const reported = stagedWindow(stage, model.id);
 				return reported === undefined || reported === model.contextWindow ? model : { ...model, contextWindow: reported };
@@ -246,21 +261,27 @@ export function createModelCatalog(
 		const select = acp.sessionConfig(sessionId)?.model;
 		let chosenModel = modelId;
 		if (modelId !== undefined) {
-			if (!select) throw new Error(`${agent.name} does not support choosing a model over ACP.`);
+			if (!select) {
+				throw new Error(`${agent.name} does not support choosing a model over ACP.`);
+			}
 			chosenModel = resolveModelChoice(select, modelId);
 			if (chosenModel === undefined) {
 				const offered = select.choices.map((choice) => choice.value).join(", ");
 				throw new Error(`${agent.name} does not offer model '${modelId}'. Available: ${offered || "none"}.`);
 			}
-			if (chosenModel !== modelId) log?.(`${agent.id}: model '${modelId}' is offered as '${chosenModel}'; using it`);
+			if (chosenModel !== modelId) {log?.(`${agent.id}: model '${modelId}' is offered as '${chosenModel}'; using it`);}
 		}
 		// The bare `acp/<agent id>` model means the model the session started with.
 		const wantedModel = chosenModel ?? acp.initialModel(sessionId);
-		if (select && wantedModel !== undefined) await acp.setSessionSetting(sessionId, "model", wantedModel, signal, instance);
+		if (select && wantedModel !== undefined) {
+			await acp.setSessionSetting(sessionId, "model", wantedModel, signal, instance);
+		}
 
 		// Re-read: switching models can change the offered reasoning levels.
 		const thoughtLevel = acp.sessionConfig(sessionId)?.thoughtLevel;
-		if (!thoughtLevel) return;
+		if (!thoughtLevel) {
+			return;
+		}
 		const level: ModelThinkingLevel = (streamOptions as SimpleStreamOptions | undefined)?.reasoning ?? "off";
 		const value = model.thinkingLevelMap?.[level] ?? thinkingLevelMap(thoughtLevel)[level];
 		if (typeof value !== "string" || !thoughtLevel.choices.some((choice) => choice.value === value)) {
@@ -282,13 +303,13 @@ export function createModelCatalog(
 		// WHY: an agent's reasoning levels can differ per model (or be absent), so each model is visited once
 		// to read its own `thought_level`; a single model needs no switch.
 		const perModel = new Map<string, AcpSelect | undefined>();
-		if (startModel !== undefined) perModel.set(startModel, startThought);
+		if (startModel !== undefined) {perModel.set(startModel, startThought);}
 		let currentModel = startModel;
 		if (choices.length > 1) {
 			let probes = 0;
 			for (const choice of choices) {
 				// Covers the starting model, read before any switch, so the session is never switched to its current model.
-				if (perModel.has(choice.value)) continue;
+				if (perModel.has(choice.value)) {continue;}
 				if (probes++ === MAX_PROBED_MODELS) {
 					log?.(`${agent.id}: probed ${MAX_PROBED_MODELS} models during discovery; the rest take the default model's levels`);
 					break;
@@ -324,7 +345,7 @@ export function createModelCatalog(
 		restore(context.stored?.models ?? [], stage);
 		if (context.allowNetwork) {
 			await Promise.all(
-				options.config.agents.map((agent) =>
+				[...agents.values()].map((agent) =>
 					discoverAgent(agent, context.signal, stage).catch((error: unknown) =>
 						log?.(`${agent.id}: model discovery failed: ${errorMessage(error)}`),
 					),

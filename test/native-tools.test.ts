@@ -1,11 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseSessionUpdate } from "../src/acp.ts";
+import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 import { createAcpToolDefinition, toToolResult } from "../src/native-tools.ts";
 
-const emptyContent = () => ({ text: [], diffs: [], terminals: [] });
-
-test("parseLocations rejects empty paths and non-positive or non-integer lines", () => {
+void test("parseLocations rejects empty paths and non-positive or non-integer lines", () => {
 	const parsed = parseSessionUpdate({
 		sessionId: "s1",
 		update: {
@@ -35,9 +33,9 @@ test("parseLocations rejects empty paths and non-positive or non-integer lines",
 	]);
 });
 
-test("rawOutputText handles strings, primitives, structured objects, and content arrays", () => {
+void test("rawOutputText handles strings, primitives, structured objects, and content arrays", () => {
 	const outputFor = (rawOutput: unknown): string =>
-		toToolResult({ status: "completed", content: emptyContent(), rawOutput }).details.output;
+		toToolResult({ status: "completed", content: emptyToolContent(), rawOutput }).details.output;
 
 	assert.equal(outputFor("plain text"), "plain text");
 	assert.equal(outputFor(42), "42");
@@ -57,10 +55,10 @@ test("rawOutputText handles strings, primitives, structured objects, and content
 	assert.equal(outputFor([]), "");
 });
 
-test("renderCall guards against non-JSON-serializable arguments", () => {
+void test("renderCall guards against non-JSON-serializable arguments", () => {
 	const definition = createAcpToolDefinition(async () => ({
 		status: "completed",
-		content: emptyContent(),
+		content: emptyToolContent(),
 		rawOutput: undefined,
 	}));
 	const theme = {

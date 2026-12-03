@@ -15,24 +15,28 @@ export type AcpContentBlock = { type: "text"; text: string } | { type: "image"; 
 
 /** Cap for a rendered transcript; the oldest part is dropped first. */
 const MAX_TRANSCRIPT_CHARS = 120_000;
-const MAX_TOOL_TEXT_CHARS = 2_000;
+const MAX_TOOL_TEXT_CHARS = 2000;
 
 /** Messages that are conversation, not prompt or tool declarations. */
-export function conversation(messages: readonly Message[]): Message[] {
+export function conversation(messages: ReadonlyArray<Message>): Array<Message> {
 	return messages.filter((message) => message.role !== "system");
 }
 
 /** `JSON.stringify` for values it cannot handle: BigInt, and shared or cyclic references, each cycle cut at `seen`. */
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
 	try {
 		return JSON.stringify(value) ?? "";
 	} catch {
 		const seen = new WeakSet();
 		return (
 			JSON.stringify(value, (_key, item: unknown) => {
-				if (typeof item === "bigint") return item.toString();
+				if (typeof item === "bigint") {
+					return item.toString();
+				}
 				if (typeof item === "object" && item !== null) {
-					if (seen.has(item)) return "[Circular]";
+					if (seen.has(item)) {
+						return "[Circular]";
+					}
 					seen.add(item);
 				}
 				return item;
@@ -63,17 +67,26 @@ export function messageKey(message: Message): string {
 }
 
 /** User content as ACP blocks; images become a note when the agent cannot take them. */
-export function userBlocks(message: UserMessage, images: boolean): AcpContentBlock[] {
-	if (typeof message.content === "string") return message.content ? [{ type: "text", text: message.content }] : [];
-	const blocks: AcpContentBlock[] = [];
+export function userBlocks(message: UserMessage, images: boolean): Array<AcpContentBlock> {
+	if (typeof message.content === "string") {
+		return message.content ? [{ type: "text", text: message.content }] : [];
+	}
+	const blocks: Array<AcpContentBlock> = [];
 	let dropped = 0;
 	for (const block of message.content) {
 		if (block.type === "text") {
-			if (block.text) blocks.push({ type: "text", text: block.text });
-		} else if (images) blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
-		else dropped++;
+			if (block.text) {
+				blocks.push({ type: "text", text: block.text });
+			}
+		} else if (images) {
+			blocks.push({ type: "image", data: block.data, mimeType: block.mimeType });
+		} else {
+			dropped++;
+		}
 	}
-	if (dropped > 0) blocks.push({ type: "text", text: `[${dropped} image attachment(s) could not be forwarded to the ACP agent]` });
+	if (dropped > 0) {
+		blocks.push({ type: "text", text: `[${dropped} image attachment(s) could not be forwarded to the ACP agent]` });
+	}
 	return blocks;
 }
 
@@ -82,7 +95,9 @@ function clip(text: string, max: number): string {
 }
 
 function textOf(content: UserMessage["content"] | ToolResultMessage["content"]): string {
-	if (typeof content === "string") return content;
+	if (typeof content === "string") {
+		return content;
+	}
 	return content.map((block) => (block.type === "text" ? block.text : "[image]")).join("\n");
 }
 
@@ -95,8 +110,12 @@ function renderMessage(message: Message): string | null {
 		}
 		case "assistant": {
 			const parts = message.content.flatMap((block) => {
-				if (block.type === "text") return block.text.trim() ? [block.text.trim()] : [];
-				if (block.type === "toolCall") return [`(called tool ${block.name} ${clip(stableJson(block.arguments), 500)})`];
+				if (block.type === "text") {
+					return block.text.trim() ? [block.text.trim()] : [];
+				}
+				if (block.type === "toolCall") {
+					return [`(called tool ${block.name} ${clip(stableJson(block.arguments), 500)})`];
+				}
 				return [];
 			});
 			return parts.length > 0 ? `[assistant]\n${parts.join("\n")}` : null;
@@ -112,11 +131,6 @@ function renderMessage(message: Message): string | null {
 
 const omissionNote = (count: number): string => `[${count} earlier message(s) omitted]\n\n`;
 
-/** Plain-text transcript of `messages`, newest last, capped from the oldest end. */
-export function renderTranscript(messages: readonly Message[]): string {
-	return transcriptOf(messages).text;
-}
-
 const truncationNote = (leftOut: number): string => `[newest message truncated: ${leftOut} characters left out]`;
 
 /**
@@ -124,7 +138,9 @@ const truncationNote = (leftOut: number): string => `[newest message truncated: 
  * WARN: `room` must leave room for the label and the note, which the caller guarantees.
  */
 function truncateNewest(text: string, room: number): string {
-	if (text.length <= room) return text;
+	if (text.length <= room) {
+		return text;
+	}
 	const label = text.slice(0, text.indexOf("\n") + 1);
 	const body = text.slice(label.length);
 	// The note's length depends on the number it prints, so the cut is repeated until the note stops growing.
@@ -132,28 +148,41 @@ function truncateNewest(text: string, room: number): string {
 	let kept = Math.max(0, room - label.length - note.length - 1);
 	while (true) {
 		const next = truncationNote(body.length - kept);
-		if (next === note) break;
+		if (next === note) {
+			break;
+		}
 		note = next;
 		kept = Math.max(0, room - label.length - note.length - 1);
 	}
 	return `${label}${note}\n${body.slice(0, kept)}`;
 }
 
-/** `renderTranscript`, with the messages the text shows: not those with nothing to show or cut by the cap. */
-export function transcriptOf(messages: readonly Message[]): { text: string; shown: Message[] } {
+/** A plain-text transcript, and the messages it shows. */
+export interface Transcript {
+	text: string;
+	shown: Array<Message>;
+}
+
+/** Plain-text transcript of `messages`, newest last, with the messages shown (omitting empty or dropped ones). */
+export function transcriptOf(messages: ReadonlyArray<Message>): Transcript {
 	const parts = messages.flatMap((message) => {
 		const text = renderMessage(message);
 		return text === null ? [] : [{ message, text }];
 	});
-	if (parts.length === 0) return { text: "", shown: [] };
-	const newest = parts[parts.length - 1]!.text;
+	const newestPart = parts.at(-1);
+	if (newestPart === undefined) {
+		return { text: "", shown: [] };
+	}
+	const newest = newestPart.text;
 	// Earlier messages are taken from the newest back, each while the text still fits with the whole newest message.
 	let start = parts.length - 1;
 	let earlier = 0;
 	while (start > 0) {
 		const header = start - 1 > 0 ? omissionNote(start - 1).length : 0;
-		const length = earlier + parts[start - 1]!.text.length + 2;
-		if (header + length + newest.length > MAX_TRANSCRIPT_CHARS) break;
+		const length = earlier + (parts[start - 1]?.text.length ?? 0) + 2;
+		if (header + length + newest.length > MAX_TRANSCRIPT_CHARS) {
+			break;
+		}
 		earlier = length;
 		start--;
 	}
