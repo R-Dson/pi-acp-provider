@@ -34,7 +34,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "test": "node --experimental-strip-types --no-warnings --test --test-reporter=spec test/*.test.ts",
-    "prepublishOnly": "npm run typecheck && npm test"
+    "prepublishOnly": "npm run typecheck && npm run lint && npm test"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

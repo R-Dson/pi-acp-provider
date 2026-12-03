@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main-oma]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same branch or pull request replaces the run still in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 22 is the oldest line Pi runs on; 24 and 26 are the other LTS lines.
+        node: [22, 24, 26]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
