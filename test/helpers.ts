@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
-import { createAcpProvider, type AcpProviderHandle, type AcpProviderOptions } from "../src/provider.ts";
+import { createAcpProvider } from "../src/provider.ts";
+import type { AcpProviderHandle, AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
 
 export const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
@@ -27,11 +28,13 @@ export function fakeAgent(overrides: Partial<AcpAgentConfig> = {}): AcpAgentConf
 }
 
 export function createProviderFactory(defaultNativeTools: boolean) {
-	const handles: AcpProviderHandle[] = [];
+	const handles: Array<AcpProviderHandle> = [];
 	test.afterEach(() => {
-		for (const handle of handles.splice(0)) handle.dispose();
+		for (const handle of handles.splice(0)) {
+			handle.dispose();
+		}
 	});
-	return (agents: AcpAgentConfig[] = [fakeAgent()], extra: Omit<AcpProviderOptions, "config"> = {}): AcpProviderHandle => {
+	return (agents: Array<AcpAgentConfig> = [fakeAgent()], extra: Omit<AcpProviderOptions, "config"> = {}): AcpProviderHandle => {
 		const handle = createAcpProvider({
 			config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: defaultNativeTools },
 			...extra,
@@ -47,9 +50,11 @@ export function firstModel(handle: AcpProviderHandle): Model<Api> {
 	return model;
 }
 
-export async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
-	const events: AssistantMessageEvent[] = [];
-	for await (const event of stream) events.push(event);
+export async function collect(stream: AssistantMessageEventStream): Promise<Array<AssistantMessageEvent>> {
+	const events: Array<AssistantMessageEvent> = [];
+	for await (const event of stream) {
+		events.push(event);
+	}
 	return events;
 }
 

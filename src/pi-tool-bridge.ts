@@ -1,10 +1,14 @@
-import { getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
+import { getCurrentTools } from "@earendil-works/pi-ai";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance, SessionSetup } from "./acp-client.ts";
 import { errorMessage, isRecord, sameJson, structuredToolIdentities } from "./acp.ts";
-import { PI_MCP_SERVER, deepMerge, type AcpAgentConfig } from "./config.ts";
-import { PiMcpServer, toMcpTool, type McpCall, type McpCallResult, type McpTool } from "./mcp-server.ts";
+import { PI_MCP_SERVER, deepMerge } from "./config.ts";
+import type { AcpAgentConfig } from "./config.ts";
+import { PiMcpServer, toMcpTool } from "./mcp-server.ts";
+import type { McpCall, McpCallResult, McpTool } from "./mcp-server.ts";
 import { ACP_TOOL_NAME } from "./native-tools.ts";
-import { PI_TOOL_NAME, type LiveTurn } from "./live-turn.ts";
+import { PI_TOOL_NAME } from "./live-turn.ts";
+import type { LiveTurn } from "./live-turn.ts";
 
 export function createPiToolBridge(deps: {
 	findLive: (predicate: (turn: LiveTurn) => boolean) => LiveTurn | undefined;
@@ -13,7 +17,7 @@ export function createPiToolBridge(deps: {
 }) {
 	const { findLive, isCurrent, log } = deps;
 	/** The tools served to each agent in each conversation, by `LiveTurn.key`, from that conversation's latest Pi context. */
-	const served = new Map<string, McpTool[]>();
+	const served = new Map<string, Array<McpTool>>();
 	/** Minted MCP nonces: their `served` key and, once `session/new` settles, the ACP session they belong to. */
 	const nonces = new Map<string, { servedKey: string; session?: { agentId: string; sessionId: string; instance: SessionInstance | undefined } }>();
 	/** The MCP nonce minted for each `session/new` params object, until the session is bound or fails. */
@@ -35,15 +39,21 @@ export function createPiToolBridge(deps: {
 	 */
 	function isPiToolPermission(agent: AcpAgentConfig, client: AcpClient, sessionId: string | undefined, params: unknown): boolean {
 		const turn = findLive((candidate) => candidate.acp === client && candidate.sessionId === sessionId && isCurrent(candidate));
-		if (!turn || turn.agent.id !== agent.id || !turn.isAccepting) return false;
+		if (!turn || turn.agent.id !== agent.id || !turn.isAccepting) {
+			return false;
+		}
 		const bound = [...nonces.values()].some(
 			({ session }) => session?.agentId === agent.id && session.sessionId === sessionId && session.instance === turn.instance,
 		);
-		if (!bound) return false;
+		if (!bound) {
+			return false;
+		}
 		const toolCall = isRecord(params) && isRecord(params.toolCall) ? params.toolCall : undefined;
 		const id = typeof toolCall?.toolCallId === "string" ? toolCall.toolCallId : undefined;
 		const identities = id === undefined ? undefined : turn.activeToolIdentities(id);
-		if (!toolCall || !identities) return false;
+		if (!toolCall || !identities) {
+			return false;
+		}
 		const tools = new Set(
 			[...structuredToolIdentities(toolCall), ...identities].map((identity) =>
 				typeof identity === "string" ? (PI_TOOL_NAME.exec(identity)?.[1] ?? null) : null,
@@ -59,7 +69,9 @@ export function createPiToolBridge(deps: {
 
 	function revokeSessionNonces(agent: AcpAgentConfig, sessionId: string): void {
 		for (const [nonce, entry] of nonces) {
-			if (entry.session?.agentId === agent.id && entry.session.sessionId === sessionId) revokeNonce(nonce);
+			if (entry.session?.agentId === agent.id && entry.session.sessionId === sessionId) {
+				revokeNonce(nonce);
+			}
 		}
 	}
 
@@ -71,7 +83,9 @@ export function createPiToolBridge(deps: {
 	 * Pi's, and starting it without them would fall back to built-ins Pi neither approves nor shows.
 	 */
 	async function mcpServer(agent: AcpAgentConfig): Promise<PiMcpServer | null> {
-		if (agent.piTools === "off") return null;
+		if (agent.piTools === "off") {
+			return null;
+		}
 		mcp ??= new PiMcpServer({ tools: (_agentId, nonce) => served.get(nonces.get(nonce)?.servedKey ?? "") ?? [], call: handleMcpCall, log });
 		try {
 			await mcp.start();
@@ -80,7 +94,7 @@ export function createPiToolBridge(deps: {
 			log?.(`Pi's MCP server failed to start: ${errorMessage(error)}`);
 			if (agent.piTools === "pi") {
 				throw new Error(
-					`Pi's tool server (MCP server "${PI_MCP_SERVER}") failed to start: ${errorMessage(error)}. ${agent.name} works with Pi's tools only, so this turn stops instead of using its built-in tools. Send the message again to retry.`,
+					`Pi's tool server (MCP server "${PI_MCP_SERVER}") failed to start: ${errorMessage(error)}. ${agent.name} works with Pi's tools only, so this turn stops instead of using its built-in tools. Send the message again to retry.`, { cause: error },
 				);
 			}
 			return null;
@@ -89,16 +103,24 @@ export function createPiToolBridge(deps: {
 
 	/** Pi's current tools as served to `agent` in the conversation `servedKey`; tells connected agents when the list changed. */
 	function updateServedTools(agent: AcpAgentConfig, servedKey: string, context: TranscriptContext): void {
-		if (agent.piTools === "off") return;
+		if (agent.piTools === "off") {
+			return;
+		}
 		const tools = getCurrentTools(context.messages).flatMap((tool) => {
-			if (tool.name === ACP_TOOL_NAME) return [];
+			if (tool.name === ACP_TOOL_NAME) {
+				return [];
+			}
 			const mcpTool = toMcpTool(tool);
-			if (!mcpTool) log?.(`${agent.id}: tool '${tool.name}' has no object schema and is not offered over MCP`);
+			if (!mcpTool) {
+				log?.(`${agent.id}: tool '${tool.name}' has no object schema and is not offered over MCP`);
+			}
 			return mcpTool ? [mcpTool] : [];
 		});
 		const previous = served.get(servedKey);
 		served.set(servedKey, tools);
-		if (previous && !sameJson(previous, tools)) mcp?.notifyToolsChanged(agent.id);
+		if (previous && !sameJson(previous, tools)) {
+			mcp?.notifyToolsChanged(agent.id);
+		}
 	}
 
 	/**
@@ -134,17 +156,24 @@ export function createPiToolBridge(deps: {
 					piOnly && params.mcpServers
 						? deepMerge(agent.sessionMeta ?? {}, agent.ownToolsOffMeta ?? {})
 						: agent.sessionMeta;
-				if (meta && Object.keys(meta).length > 0) params._meta = meta;
+				if (meta && Object.keys(meta).length > 0) {
+					params._meta = meta;
+				}
 				return params;
 			},
 			settled: (params, sessionId) => {
 				const nonce = mintedNonces.get(params);
-				if (nonce === undefined) return;
+				if (nonce === undefined) {
+					return;
+				}
 				mintedNonces.delete(params);
-				if (sessionId === undefined) revokeNonce(nonce);
-				else {
+				if (sessionId === undefined) {
+					revokeNonce(nonce);
+				} else {
 					const entry = nonces.get(nonce);
-					if (entry) entry.session = { agentId: agent.id, sessionId, instance: client.instance(sessionId) };
+					if (entry) {
+						entry.session = { agentId: agent.id, sessionId, instance: client.instance(sessionId) };
+					}
 				}
 			},
 		};

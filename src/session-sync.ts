@@ -2,7 +2,8 @@ import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-
 import { isRecord } from "./acp.ts";
 import type { SystemPromptMode } from "./config.ts";
 import { ACP_PROVIDER_ID } from "./models.ts";
-import { messageKey, stableJson, tagged, transcriptOf, userBlocks, type AcpContentBlock } from "./transcript.ts";
+import { messageKey, stableJson, tagged, transcriptOf, userBlocks } from "./transcript.ts";
+import type { AcpContentBlock } from "./transcript.ts";
 
 export type KeyOf = (message: Message) => string;
 
@@ -11,7 +12,9 @@ export function createKeyCache(): KeyOf {
 	const cache = new Map<Message, string>();
 	return (message) => {
 		let key = cache.get(message);
-		if (key === undefined) cache.set(message, (key = messageKey(message)));
+		if (key === undefined) {
+			cache.set(message, (key = messageKey(message)));
+		}
 		return key;
 	};
 }
@@ -66,8 +69,12 @@ export const newSyncState = (systemPrompt: string): SyncState => ({
 	systemPrompt,
 });
 
-export function tailStart(messages: readonly Message[]): number {
-	for (let index = messages.length - 1; index >= 0; index--) if (messages[index]?.role === "assistant") return index + 1;
+export function tailStart(messages: ReadonlyArray<Message>): number {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		if (messages[index]?.role === "assistant") {
+			return index + 1;
+		}
+	}
 	return 0;
 }
 
@@ -76,15 +83,17 @@ export function tailStart(messages: readonly Message[]): number {
  * reply; the ones the session already got are filtered out as delivered. An `aborted` one counts as an
  * answer: the user stopped that request, so it must not run again.
  */
-function requestStart(messages: readonly Message[]): number {
+function requestStart(messages: ReadonlyArray<Message>): number {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const candidate = messages[index];
-		if (candidate?.role === "assistant" && candidate.stopReason !== "error") return index + 1;
+		if (candidate?.role === "assistant" && candidate.stopReason !== "error") {
+			return index + 1;
+		}
 	}
 	return 0;
 }
 
-export function requestUsers(messages: readonly Message[]): UserMessage[] {
+export function requestUsers(messages: ReadonlyArray<Message>): Array<UserMessage> {
 	return messages.slice(requestStart(messages)).filter((candidate): candidate is UserMessage => candidate.role === "user");
 }
 
@@ -93,30 +102,44 @@ function isOwnReply(state: SyncState, message: Message): boolean {
 }
 
 function isOwn(state: SyncState, message: Message, key: string): boolean {
-	if (isOwnReply(state, message) || state.seeded.has(key)) return true;
-	if (message.role === "toolResult") return state.ours.has(message.toolCallId);
+	if (isOwnReply(state, message) || state.seeded.has(key)) {
+		return true;
+	}
+	if (message.role === "toolResult") {
+		return state.ours.has(message.toolCallId);
+	}
 	return message.role === "user" && state.delivered.has(key);
 }
 
-export function diverged(state: SyncState, messages: readonly Message[], keyOf: KeyOf = messageKey): boolean {
-	if (state.first !== undefined && messages[0] && keyOf(messages[0]) !== state.first) return true;
+export function diverged(state: SyncState, messages: ReadonlyArray<Message>, keyOf: KeyOf = messageKey): boolean {
+	if (state.first !== undefined && messages[0] && keyOf(messages[0]) !== state.first) {
+		return true;
+	}
 	const hasReply = (timestamp: number): boolean =>
 		messages.some((candidate) => candidate.role === "assistant" && candidate.timestamp === timestamp);
-	if (state.anchor !== undefined && !hasReply(state.anchor)) return true;
-	if (state.lastStreamed !== undefined && !hasReply(state.lastStreamed)) return true;
+	if (state.anchor !== undefined && !hasReply(state.anchor)) {
+		return true;
+	}
+	if (state.lastStreamed !== undefined && !hasReply(state.lastStreamed)) {
+		return true;
+	}
 	const keys = new Set(messages.map(keyOf));
 	return [...state.kept].some((key) => !keys.has(key));
 }
 
-export function keepConfirmed(state: SyncState, messages: readonly Message[], keyOf: KeyOf = messageKey): void {
+export function keepConfirmed(state: SyncState, messages: ReadonlyArray<Message>, keyOf: KeyOf = messageKey): void {
 	for (const message of messages) {
 		const key = keyOf(message);
-		if (state.delivered.has(key) || state.shown.has(key)) state.kept.add(key);
+		if (state.delivered.has(key) || state.shown.has(key)) {
+			state.kept.add(key);
+		}
 	}
 }
 
 export function noteStreamed(state: SyncState | undefined, message: AssistantMessage): void {
-	if (!state?.ownStamps.has(message.timestamp) || message.stopReason === "error") return;
+	if (!state?.ownStamps.has(message.timestamp) || message.stopReason === "error") {
+		return;
+	}
 	state.lastStreamed = message.timestamp;
 }
 
@@ -130,39 +153,49 @@ const isDropped = (steer: PendingSteer): boolean => steer.rejections >= MAX_STEE
 
 /** WHY: kept apart from any `SyncState`, so they outlive a replaced or re-seeded session and reach its next prompt. */
 export class PendingSteers {
-	readonly #byOwner = new Map<string, PendingSteer[]>();
+	readonly #byOwner = new Map<string, Array<PendingSteer>>();
 
 	has(owner: string, key: string): boolean {
 		return this.#byOwner.get(owner)?.some((steer) => steer.key === key) === true;
 	}
 
-	hold(owner: string, steers: readonly UserMessage[]): void {
+	hold(owner: string, steers: ReadonlyArray<UserMessage>): void {
 		const held = this.#byOwner.get(owner) ?? [];
 		for (const message of steers) {
 			const key = messageKey(message);
-			if (!held.some((steer) => steer.key === key)) held.push({ message, key, rejections: 0 });
+			if (!held.some((steer) => steer.key === key)) {
+				held.push({ message, key, rejections: 0 });
+			}
 		}
 		this.#byOwner.set(owner, held);
 	}
 
-	deliver(owner: string, state: SyncState | undefined, keys: readonly string[]): void {
-		for (const key of keys) state?.delivered.add(key);
+	deliver(owner: string, state: SyncState | undefined, keys: ReadonlyArray<string>): void {
+		for (const key of keys) {
+			state?.delivered.add(key);
+		}
 		const held = this.#byOwner.get(owner);
-		if (held) this.#byOwner.set(owner, held.filter((steer) => !keys.includes(steer.key)));
+		if (held) {
+			this.#byOwner.set(owner, held.filter((steer) => !keys.includes(steer.key)));
+		}
 	}
 
-	reject(owner: string, keys: readonly string[]): PendingSteer[] {
-		const dropped: PendingSteer[] = [];
+	reject(owner: string, keys: ReadonlyArray<string>): Array<PendingSteer> {
+		const dropped: Array<PendingSteer> = [];
 		for (const steer of this.#byOwner.get(owner) ?? []) {
-			if (!keys.includes(steer.key)) continue;
+			if (!keys.includes(steer.key)) {
+				continue;
+			}
 			steer.rejections++;
-			if (steer.rejections === MAX_STEER_REJECTIONS) dropped.push(steer);
+			if (steer.rejections === MAX_STEER_REJECTIONS) {
+				dropped.push(steer);
+			}
 		}
 		return dropped;
 	}
 
 	/** WARN: dropped steers stay listed, unsent, so that they stay out of history seeds as well. */
-	recover(owner: string, messages: readonly Message[], state: SyncState, keyOf: KeyOf = messageKey): PendingSteer[] {
+	recover(owner: string, messages: ReadonlyArray<Message>, state: SyncState, keyOf: KeyOf = messageKey): Array<PendingSteer> {
 		const branch = new Set(messages.map(keyOf));
 		const kept = (this.#byOwner.get(owner) ?? []).filter((steer) => branch.has(steer.key) && !state.delivered.has(steer.key));
 		this.#byOwner.set(owner, kept);
@@ -175,15 +208,15 @@ export class PendingSteers {
 }
 
 export interface PromptPart {
-	blocks: AcpContentBlock[];
+	blocks: Array<AcpContentBlock>;
 	/** WHY: fixed before an `onPayload` hook can change the blocks, so `partsIn` can see a rewrite. */
-	sent: string[];
+	sent: Array<string>;
 	record: () => void;
 	omit: () => void;
 	steer: string | undefined;
 }
 
-function promptPart(blocks: AcpContentBlock[], record: () => void, options: { omit?: () => void; steer?: string } = {}): PromptPart {
+function promptPart(blocks: Array<AcpContentBlock>, record: () => void, options: { omit?: () => void; steer?: string } = {}): PromptPart {
 	return { blocks, sent: blocks.map((block) => JSON.stringify(block)), record, omit: options.omit ?? (() => {}), steer: options.steer };
 }
 
@@ -194,24 +227,29 @@ function promptPart(blocks: AcpContentBlock[], record: () => void, options: { om
  * WARN: a part a hook rewrote, or an ambiguous one, counts as not sent: wrongly sending again is
  * recoverable, wrongly recording delivery loses the content.
  */
-export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptPart[] {
-	const prompt: unknown[] = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
+export function partsIn(parts: ReadonlyArray<PromptPart>, payload: unknown): Array<PromptPart> {
+	const prompt: Array<unknown> = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
 	const ours = new Set<unknown>(parts.flatMap((part) => part.blocks));
 	const kept = new Set<unknown>();
 	const rebuilt = new Map<string, number>();
 	for (const block of prompt) {
-		if (ours.has(block)) kept.add(block);
-		else {
+		if (ours.has(block)) {
+			kept.add(block);
+		} else {
 			const text = stableJson(block);
 			rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
 		}
 	}
 	const owners = new Map<string, number>();
-	for (const text of parts.flatMap((part) => part.sent)) owners.set(text, (owners.get(text) ?? 0) + 1);
+	for (const text of parts.flatMap((part) => part.sent)) {
+		owners.set(text, (owners.get(text) ?? 0) + 1);
+	}
 	return parts.filter((part) =>
 		part.blocks.every((block, index) => {
 			const text = part.sent[index]!;
-			if (kept.has(block)) return stableJson(block) === text;
+			if (kept.has(block)) {
+				return stableJson(block) === text;
+			}
 			return owners.get(text) === 1 && rebuilt.get(text) === 1;
 		}),
 	);
@@ -222,9 +260,9 @@ export interface PromptInput {
 	systemPrompt: string;
 	state: SyncState;
 	/** WARN: system messages must be filtered out (`conversation`): they would move the first-message key and the tail. */
-	messages: readonly Message[];
+	messages: ReadonlyArray<Message>;
 	/** WARN: must be what `steers.recover` returned for these `messages`, or off-branch or delivered steers are sent. */
-	held: readonly PendingSteer[];
+	held: ReadonlyArray<PendingSteer>;
 	images: boolean;
 	replyTimestamp: number;
 	steers: PendingSteers;
@@ -233,13 +271,13 @@ export interface PromptInput {
 }
 
 export interface PromptBuild {
-	parts: PromptPart[];
-	blocks: AcpContentBlock[];
+	parts: Array<PromptPart>;
+	blocks: Array<AcpContentBlock>;
 	/**
 	 * WARN: run it only once the agent accepts the prompt, with the parts `partsIn` found in the sent
 	 * payload; until then the build has changed no state, so a rejected prompt is retried in full.
 	 */
-	commit: (sent: readonly PromptPart[]) => void;
+	commit: (sent: ReadonlyArray<PromptPart>) => void;
 }
 
 export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
@@ -247,7 +285,7 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	const keyOf = input.keyOf ?? createKeyCache();
 	const tail = messages.slice(tailStart(messages));
 	const users = requestUsers(messages);
-	const parts: PromptPart[] = [];
+	const parts: Array<PromptPart> = [];
 	if (systemPromptMode !== "off" && systemPrompt !== "" && state.systemPrompt !== systemPrompt) {
 		const intro = state.systemPrompt
 			? "Pi, the host application you run in, updated its instructions. They replace the earlier ones:"
@@ -262,7 +300,9 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	// WHY: pending steers and the users of an unanswered request are requests the agent never got, so
 	// they go as user blocks, never as history.
 	const unseen = history.slice(anchorIndex + 1).filter((candidate) => {
-		if (requestUserSet.has(candidate)) return false;
+		if (requestUserSet.has(candidate)) {
+			return false;
+		}
 		const key = keyOf(candidate);
 		return !heldKeys.has(key) && !isOwn(state, candidate, key);
 	});
@@ -274,15 +314,21 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 			promptPart(
 				[tagged("conversation-history", transcript, intro)],
 				() => {
-					for (const seen of unseen) state.seeded.add(keyOf(seen));
-					for (const seen of shown) state.shown.add(keyOf(seen));
+					for (const seen of unseen) {
+						state.seeded.add(keyOf(seen));
+					}
+					for (const seen of shown) {
+						state.shown.add(keyOf(seen));
+					}
 				},
 				// WHY: the anchor must stay before history the session never got, or later prompts skip it.
 				{ omit: () => (heldHistory = history.indexOf(unseen[0]!)) },
 			),
 		);
 	}
-	if (late.length > 0) parts.push(promptPart([{ type: "text", text: LATE_STEER_NOTE }], () => {}));
+	if (late.length > 0) {
+		parts.push(promptPart([{ type: "text", text: LATE_STEER_NOTE }], () => {}));
+	}
 	for (const steer of late) {
 		const record = (): void => steers.deliver(owner, state, [steer.key]);
 		parts.push(promptPart(userBlocks(steer.message, images), record, { steer: steer.key }));
@@ -291,7 +337,9 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	const fresh = sendable.filter((user) => !state.delivered.has(keyOf(user)));
 	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough.
 	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : sendable.slice(-1);
-	if (sentUsers.length === 0 && late.length === 0) return null;
+	if (sentUsers.length === 0 && late.length === 0) {
+		return null;
+	}
 	for (const user of sentUsers) {
 		// WHY: once the agent answers, a user the hook left out falls behind the reply and would reach the
 		// next prompt only as history; held, it goes as a late user block instead.
@@ -299,10 +347,14 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		const omit = (): void => steers.hold(owner, [user]);
 		parts.push(promptPart(userBlocks(user, images), () => state.delivered.add(key), { omit }));
 	}
-	const commit = (sent: readonly PromptPart[]): void => {
-		for (const part of parts) (sent.includes(part) ? part.record : part.omit)();
+	const commit = (sent: ReadonlyArray<PromptPart>): void => {
+		for (const part of parts) {
+			(sent.includes(part) ? part.record : part.omit)();
+		}
 		const newestOwn = history.slice(0, heldHistory).findLast((candidate) => isOwnReply(state, candidate));
-		if (newestOwn) state.anchor = newestOwn.timestamp;
+		if (newestOwn) {
+			state.anchor = newestOwn.timestamp;
+		}
 		state.first = messages[0] ? keyOf(messages[0]) : undefined;
 		state.ownStamps.add(replyTimestamp);
 	};

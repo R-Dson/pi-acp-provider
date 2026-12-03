@@ -10,18 +10,18 @@ import { fakePath } from "./helpers.ts";
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
 	description: string;
-	getArgumentCompletions: (prefix: string) => Promise<{ value: string; description: string }[] | null>;
+	getArgumentCompletions: (prefix: string) => Promise<Array<{ value: string; description: string }> | null>;
 	handler: (args: string, ctx: unknown) => Promise<void>;
 }
 
 /** Minimal structural double of the ExtensionAPI surface the extension uses. */
 function makeFakePi() {
-	const providers: unknown[] = [];
+	const providers: Array<unknown> = [];
 	const handlers = new Map<string, EventHandler>();
 	const commands = new Map<string, FakeCommand>();
-	const sent: string[] = [];
-	const models: unknown[] = [];
-	const tools: { name: string; prepareLoadout?: (loadout: unknown) => { hiddenDeclarations?: readonly string[] } | undefined }[] = [];
+	const sent: Array<string> = [];
+	const models: Array<unknown> = [];
+	const tools: Array<{ name: string; prepareLoadout?: (loadout: unknown) => { hiddenDeclarations?: ReadonlyArray<string> } | undefined }> = [];
 	const pi = {
 		registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
 		getActiveTools: () => tools.map((tool) => tool.name),
@@ -44,12 +44,15 @@ function withSettings(settings: unknown, fn: () => void | Promise<void>) {
 	const previous = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDir;
 	return Promise.resolve(fn()).finally(() => {
-		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previous;
+		if (previous === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = previous;
+		}
 	});
 }
 
-test("agents from settings.json become acp models", () =>
+void test("agents from settings.json become acp models", () =>
 	withSettings(
 		{ acp: { agents: { copilot: { command: "copilot", args: ["--acp"] }, gemini: { name: "Gemini", command: "gemini" } } } },
 		async () => {
@@ -58,7 +61,7 @@ test("agents from settings.json become acp models", () =>
 			assert.equal(providers.length, 1);
 			const provider = providers[0] as {
 				id: string;
-				getModels: () => { id: string; name: string }[];
+				getModels: () => Array<{ id: string; name: string }>;
 				auth: { apiKey?: { resolve: (input: unknown) => Promise<unknown> } };
 			};
 			assert.equal(provider.id, "acp");
@@ -76,12 +79,12 @@ test("agents from settings.json become acp models", () =>
 		},
 	));
 
-test("no configured agents warns once at startup", () =>
+void test("no configured agents warns once at startup", () =>
 	withSettings({}, () => {
 		const { pi, providers, handlers } = makeFakePi();
 		acpExtension(pi);
-		assert.deepEqual((providers[0] as { getModels: () => unknown[] }).getModels(), []);
-		const notices: string[] = [];
+		assert.deepEqual((providers[0] as { getModels: () => Array<unknown> }).getModels(), []);
+		const notices: Array<string> = [];
 		const ctx = { cwd: "/tmp", hasUI: true, ui: { notify: (message: string) => notices.push(message) } };
 		handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, ctx);
 		handlers.get("session_start")?.({ type: "session_start", reason: "new" }, ctx);
@@ -90,7 +93,7 @@ test("no configured agents warns once at startup", () =>
 		handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, undefined);
 	}));
 
-test("each agent gets a command that completes and runs its advertised slash commands", () =>
+void test("each agent gets a command that completes and runs its advertised slash commands", () =>
 	withSettings(
 		{ acp: { agents: { fake: { command: process.execPath, args: [fakePath] } } } },
 		async () => {
@@ -114,7 +117,7 @@ test("each agent gets a command that completes and runs its advertised slash com
 				{ value: "session", label: "session", description: "Session tools (info | rename)" },
 			]);
 
-			const notes: string[] = [];
+			const notes: Array<string> = [];
 			const ctx = { model: undefined, ui: { notify: (text: string) => notes.push(text) } };
 			await command.handler("", ctx);
 			assert.match(notes[0] ?? "", /\/fake context  Show context usage/);
@@ -125,7 +128,7 @@ test("each agent gets a command that completes and runs its advertised slash com
 		},
 	));
 
-test("the mirror tool is registered and hides its own declaration", () =>
+void test("the mirror tool is registered and hides its own declaration", () =>
 	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
 		const { pi, tools } = makeFakePi();
 		acpExtension(pi);
@@ -136,7 +139,7 @@ test("the mirror tool is registered and hides its own declaration", () =>
 		assert.deepEqual(tools[0]?.prepareLoadout?.({})?.hiddenDeclarations, ["acp_tool"]);
 	}));
 
-test("nativeTools: false keeps inline tool notices and registers no tool", () =>
+void test("nativeTools: false keeps inline tool notices and registers no tool", () =>
 	withSettings({ acp: { nativeTools: false, agents: { fake: { command: "fake" } } } }, () => {
 		const { pi, tools } = makeFakePi();
 		acpExtension(pi);

@@ -9,10 +9,12 @@
  * (`prepareLoadout`), so no model is ever offered it.
  */
 
-import { generateDiffString, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { generateDiffString, renderDiff } from "@earendil-works/pi-coding-agent";
+import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isRecord, type AcpToolContent, type AcpToolDiff, type AcpToolLocation, type ToolCallStatus } from "./acp.ts";
+import { isRecord } from "./acp.ts";
+import type { AcpToolContent, AcpToolDiff, AcpToolLocation, ToolCallStatus } from "./acp.ts";
 
 export const ACP_TOOL_NAME = "acp_tool";
 
@@ -21,13 +23,13 @@ export interface AcpToolArgs {
 	agent: string;
 	title: string;
 	kind?: string;
-	locations?: AcpToolLocation[];
+	locations?: Array<AcpToolLocation>;
 	input?: unknown;
 }
 
 export type AcpToolDetails = {
 	status: ToolCallStatus | "unknown";
-	diffs: { path: string; diff: string; created: boolean }[];
+	diffs: Array<{ path: string; diff: string; created: boolean }>;
 	output: string;
 };
 
@@ -51,7 +53,9 @@ const COLLAPSED_LINES = 12;
 
 /** `rawInput` for the transcript, dropped when too large to be worth keeping. */
 export function compactInput(rawInput: unknown): unknown {
-	if (rawInput === undefined) return undefined;
+	if (rawInput === undefined) {
+		return undefined;
+	}
 	try {
 		const json = JSON.stringify(rawInput);
 		return json !== undefined && json.length <= MAX_INPUT_CHARS ? rawInput : undefined;
@@ -69,7 +73,7 @@ function formatJson(value: unknown): string {
 	}
 }
 
-function contentBlocksText(items: readonly unknown[]): string {
+function contentBlocksText(items: ReadonlyArray<unknown>): string {
 	return items
 		.map((item) => {
 			const block = isRecord(item) && item.type === "content" ? item.content : item;
@@ -80,19 +84,35 @@ function contentBlocksText(items: readonly unknown[]): string {
 }
 
 function rawOutputText(rawOutput: unknown): string {
-	if (rawOutput === undefined || rawOutput === null) return "";
-	if (typeof rawOutput === "string" || typeof rawOutput === "number" || typeof rawOutput === "boolean") return String(rawOutput);
-	if (Array.isArray(rawOutput)) return rawOutput.length === 0 ? "" : contentBlocksText(rawOutput) || formatJson(rawOutput);
-	if (!isRecord(rawOutput)) return "";
-	if (typeof rawOutput.output === "string") return rawOutput.output;
-	if (typeof rawOutput.text === "string") return rawOutput.text;
+	if (rawOutput === undefined || rawOutput === null) {
+		return "";
+	}
+	if (typeof rawOutput === "string" || typeof rawOutput === "number" || typeof rawOutput === "boolean") {
+		return String(rawOutput);
+	}
+	if (Array.isArray(rawOutput)) {
+		return rawOutput.length === 0 ? "" : contentBlocksText(rawOutput) || formatJson(rawOutput);
+	}
+	if (!isRecord(rawOutput)) {
+		return "";
+	}
+	if (typeof rawOutput.output === "string") {
+		return rawOutput.output;
+	}
+	if (typeof rawOutput.text === "string") {
+		return rawOutput.text;
+	}
 	if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
 		return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
 	}
-	if (typeof rawOutput.content === "string") return rawOutput.content;
+	if (typeof rawOutput.content === "string") {
+		return rawOutput.content;
+	}
 	if (Array.isArray(rawOutput.content)) {
 		const text = contentBlocksText(rawOutput.content);
-		if (text) return text;
+		if (text) {
+			return text;
+		}
 	}
 	return Object.keys(rawOutput).length > 0 ? formatJson(rawOutput) : "";
 }
@@ -126,7 +146,9 @@ type Theme = Parameters<NonNullable<ToolDefinition["renderCall"]>>[1];
 
 function clip(text: string, expanded: boolean, theme: Theme): string {
 	const lines = text.split("\n");
-	if (expanded || lines.length <= COLLAPSED_LINES) return text;
+	if (expanded || lines.length <= COLLAPSED_LINES) {
+		return text;
+	}
 	const hidden = lines.length - COLLAPSED_LINES;
 	return `${lines.slice(0, COLLAPSED_LINES).join("\n")}\n${theme.fg("muted", `… ${hidden} more lines (expand to see all)`)}`;
 }
@@ -148,7 +170,9 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			let text = `${kind}${theme.fg("toolTitle", theme.bold(args.title || "tool"))}`;
 			const paths = (args.locations ?? []).map((location) => (location.line ? `${location.path}:${location.line}` : location.path));
 			const shownPaths = paths.filter((path) => !args.title?.includes(path));
-			if (shownPaths.length > 0) text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
+			if (shownPaths.length > 0) {
+				text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
+			}
 			if (context.expanded && args.input !== undefined) {
 				text += `\n${theme.fg("muted", formatJson(args.input))}`;
 			}
@@ -156,14 +180,22 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 		},
 		renderResult(result, { expanded, isPartial }, theme) {
 			const details = result.details as AcpToolDetails | undefined;
-			if (!details) return new Text("", 0, 0);
-			const parts: string[] = [];
+			if (!details) {
+				return new Text("", 0, 0);
+			}
+			const parts: Array<string> = [];
 			for (const diff of details.diffs) {
 				parts.push(theme.fg("muted", `${diff.created ? "created" : "edited"} ${diff.path}`));
-				if (diff.diff) parts.push(clip(renderDiff(diff.diff), expanded, theme));
+				if (diff.diff) {
+					parts.push(clip(renderDiff(diff.diff), expanded, theme));
+				}
 			}
-			if (details.output) parts.push(theme.fg("toolOutput", clip(details.output.trimEnd(), expanded, theme)));
-			if (!isPartial && details.status === "failed" && parts.length === 0) parts.push(theme.fg("error", "failed"));
+			if (details.output) {
+				parts.push(theme.fg("toolOutput", clip(details.output.trimEnd(), expanded, theme)));
+			}
+			if (!isPartial && details.status === "failed" && parts.length === 0) {
+				parts.push(theme.fg("error", "failed"));
+			}
 			return new Text(parts.join("\n"), 0, 0);
 		},
 	};

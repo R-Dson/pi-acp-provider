@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { emptyToolContent, parseSessionUpdate } from "../src/acp.ts";
 import { createAcpToolDefinition, toToolResult } from "../src/native-tools.ts";
 
-test("parseLocations rejects empty paths and non-positive or non-integer lines", () => {
+void test("parseLocations rejects empty paths and non-positive or non-integer lines", () => {
 	const parsed = parseSessionUpdate({
 		sessionId: "s1",
 		update: {
@@ -33,7 +33,7 @@ test("parseLocations rejects empty paths and non-positive or non-integer lines",
 	]);
 });
 
-test("rawOutputText handles strings, primitives, structured objects, and content arrays", () => {
+void test("rawOutputText handles strings, primitives, structured objects, and content arrays", () => {
 	const outputFor = (rawOutput: unknown): string =>
 		toToolResult({ status: "completed", content: emptyToolContent(), rawOutput }).details.output;
 
@@ -55,7 +55,7 @@ test("rawOutputText handles strings, primitives, structured objects, and content
 	assert.equal(outputFor([]), "");
 });
 
-test("renderCall guards against non-JSON-serializable arguments", () => {
+void test("renderCall guards against non-JSON-serializable arguments", () => {
 	const definition = createAcpToolDefinition(async () => ({
 		status: "completed",
 		content: emptyToolContent(),

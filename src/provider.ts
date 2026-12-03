@@ -31,55 +31,26 @@
  *   "none"`) run in a separate, throwaway agent process.
  */
 
-import {
-	createAssistantMessageEventStream,
-	getCurrentSystemPrompt,
-	type Api,
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type Message,
-	type Model,
-	type Provider,
-	type StreamOptions,
-	type ToolResultMessage,
-	type TranscriptContext,
-	type UserMessage,
-} from "@earendil-works/pi-ai";
-import { AcpClient, AcpRpcError, abortable, type ServerRequest, type SessionInstance, type SessionSetup } from "./acp-client.ts";
-import {
-	RPC_INVALID_PARAMS,
-	RPC_METHOD_NOT_FOUND,
-	autoApprove,
-	autoReject,
-	errorMessage,
-	parsePermissionRequest,
-	type AcpAgentInfo,
-	type AcpCommand,
-	type AcpPermissionOutcome,
-	type AcpPermissionRequest,
-} from "./acp.ts";
-import { deepMerge, type AcpAgentConfig, type AcpProviderConfig } from "./config.ts";
-import { addUsage, createMessageWriter, failTurn, finishTurn, zeroUsage, type MessageWriter } from "./message-writer.ts";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model, Provider, StreamOptions, ToolResultMessage, TranscriptContext, UserMessage } from "@earendil-works/pi-ai";
+import { AcpClient, AcpRpcError, abortable } from "./acp-client.ts";
+import type { ServerRequest, SessionInstance, SessionSetup } from "./acp-client.ts";
+import { RPC_INVALID_PARAMS, RPC_METHOD_NOT_FOUND, autoApprove, autoReject, errorMessage, parsePermissionRequest } from "./acp.ts";
+import type { AcpAgentInfo, AcpCommand, AcpPermissionOutcome, AcpPermissionRequest } from "./acp.ts";
+import { deepMerge } from "./config.ts";
+import type { AcpAgentConfig, AcpProviderConfig } from "./config.ts";
+import { addUsage, createMessageWriter, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
+import type { MessageWriter } from "./message-writer.ts";
 import { ACP_PROVIDER_ID, createModelCatalog, parseModelId } from "./models.ts";
 import type { McpCallResult, McpContent } from "./mcp-server.ts";
 import type { AwaitTool } from "./native-tools.ts";
-import {
-	PendingSteers,
-	buildPromptBlocks,
-	createKeyCache,
-	diverged,
-	keepConfirmed,
-	newSyncState,
-	partsIn,
-	requestUsers,
-	tailStart,
-	type KeyOf,
-	type PromptPart,
-	type SyncState,
-} from "./session-sync.ts";
-import { createTurnStore, type LiveTurn } from "./live-turn.ts";
+import { PendingSteers, buildPromptBlocks, createKeyCache, diverged, keepConfirmed, newSyncState, partsIn, requestUsers, tailStart } from "./session-sync.ts";
+import type { KeyOf, PromptPart, SyncState } from "./session-sync.ts";
+import { createTurnStore } from "./live-turn.ts";
+import type { LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
-import { conversation, tagged, transcriptOf, userBlocks, type AcpContentBlock } from "./transcript.ts";
+import { conversation, tagged, transcriptOf, userBlocks } from "./transcript.ts";
+import type { AcpContentBlock } from "./transcript.ts";
 
 export { piToolRef } from "./live-turn.ts";
 export { ACP_PROVIDER_ID } from "./models.ts";
@@ -113,7 +84,7 @@ export interface AcpProviderHandle {
 	/** Id of the agent that serves `modelId` (`<agent id>` or `<agent id>/<model id>`), if any. */
 	agentFor(modelId: string): string | undefined;
 	/** Slash commands the agent's current session advertised; empty until it has started. */
-	commands(agentId: string): Promise<AcpCommand[]>;
+	commands(agentId: string): Promise<Array<AcpCommand>>;
 	/** Resolves a mirrored tool call once its agent reports a final status (the mirror tool's `execute`). */
 	awaitTool: AwaitTool;
 	/** Kills all agent processes; the provider respawns them if used again. */
@@ -125,10 +96,12 @@ const turnKey = (agentId: string, id: string): string => `${agentId}\u0000${id}`
 
 /** Pi tool result content for the agent's MCP request. */
 function toMcpResult(message: ToolResultMessage): McpCallResult {
-	const content: McpContent[] = message.content.map((block) =>
+	const content: Array<McpContent> = message.content.map((block) =>
 		block.type === "text" ? { type: "text", text: block.text } : { type: "image", data: block.data, mimeType: block.mimeType },
 	);
-	if (content.length === 0) content.push({ type: "text", text: message.isError ? "The tool failed." : "Done." });
+	if (content.length === 0) {
+		content.push({ type: "text", text: message.isError ? "The tool failed." : "Done." });
+	}
 	return message.isError ? { content, isError: true } : { content };
 }
 
@@ -165,14 +138,22 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			throw new AcpRpcError(`pi-acp-provider does not support '${method}'`, RPC_METHOD_NOT_FOUND);
 		}
 		const request = parsePermissionRequest(params);
-		if (!request) throw new AcpRpcError("Malformed session/request_permission params", RPC_INVALID_PARAMS);
+		if (!request) {
+			throw new AcpRpcError("Malformed session/request_permission params", RPC_INVALID_PARAMS);
+		}
 		// A cancelled turn must answer every pending permission request with `cancelled`.
-		if (signal?.aborted) return { outcome: { outcome: "cancelled" } };
+		if (signal?.aborted) {
+			return { outcome: { outcome: "cancelled" } };
+		}
 		// WHY: a summary needs no tools and Pi shows none of an isolated session's calls, so nothing there is
 		// granted (fail closed); this is the only guard for agents without `ownToolsOffMeta` (Codex).
-		if (isolated) return { outcome: autoReject(request) };
+		if (isolated) {
+			return { outcome: autoReject(request) };
+		}
 		// Pi's own tools pass Pi's approval when Pi runs them, so the agent's check is redundant.
-		if (isPiToolPermission(agent, client, sessionId, params)) return { outcome: autoApprove(request) };
+		if (isPiToolPermission(agent, client, sessionId, params)) {
+			return { outcome: autoApprove(request) };
+		}
 		const outcome = await policy(request, { agent, signal });
 		return { outcome: signal?.aborted ? { outcome: "cancelled" } : outcome };
 	};
@@ -234,7 +215,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		modelId: string | undefined;
 		model: Model<Api>;
 		streamOptions: StreamOptions | undefined;
-		messages: readonly Message[];
+		messages: ReadonlyArray<Message>;
 		systemPrompt: string;
 		signal: AbortSignal;
 		keyOf: KeyOf;
@@ -374,7 +355,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		stream.push({ type: "start", partial: message });
 		const onRawUpdate = rawUpdateHook(streamOptions, model);
 		let payload: unknown;
-		let sent: PromptPart[];
+		let sent: Array<PromptPart>;
 		try {
 			const defaultPayload = { sessionId, prompt: prompt.blocks };
 			// WHY: a superseded request must end now, not once its hook returns.
@@ -412,7 +393,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	 * Hands Pi's tool results to the agent's waiting MCP requests and delivers
 	 * the steering messages Pi queued after them.
 	 */
-	async function continueTurn(turn: LiveTurn, tail: readonly Message[], keyOf: KeyOf): Promise<void> {
+	async function continueTurn(turn: LiveTurn, tail: ReadonlyArray<Message>, keyOf: KeyOf): Promise<void> {
 		const state = syncOf(turn);
 		const results = tail.filter(
 			(candidate): candidate is ToolResultMessage => candidate.role === "toolResult" && turn.hasPiCall(candidate.toolCallId),
@@ -434,13 +415,17 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// The steer goes first, so the agent has it queued before it reads the tool results.
 		if (!steerDelivered && turn.steering && turn.isRunning) {
 			try {
-				if ((await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered") deliver();
+				if ((await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered") {
+					deliver();
+				}
 			} catch (error) {
 				log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
 			}
 		}
 		for (const [index, result] of results.entries()) {
-			if (!turn.hasPiCall(result.toolCallId)) continue;
+			if (!turn.hasPiCall(result.toolCallId)) {
+				continue;
+			}
 			const reply = toMcpResult(result);
 			if (!steerDelivered && index === results.length - 1) {
 				// WHY: MCP results carry images whatever the agent's prompt capabilities say.
@@ -458,7 +443,9 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			}
 			turn.settlePiCall(result.toolCallId, reply);
 		}
-		if (steerDelivered) return;
+		if (steerDelivered) {
+			return;
+		}
 		pendingSteers.hold(turn.key, steers);
 		turn.enqueuePrompt({
 			payload: { sessionId: turn.sessionId, prompt: steerBlocks },
@@ -485,14 +472,21 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const sessionId = await client.ensureSession({ signal, setup: isolatedSetup(agent) });
 			await applySettings(client, agent, sessionId, modelId, model, streamOptions);
 			const info = client.info ?? (await client.ensureReady(signal));
-			const blocks: AcpContentBlock[] = [];
+			const blocks: Array<AcpContentBlock> = [];
 			const systemPrompt = getCurrentSystemPrompt(context.messages);
-			if (systemPrompt) blocks.push(tagged("system-instructions", systemPrompt, "Instructions for this request:"));
+			if (systemPrompt) {
+				blocks.push(tagged("system-instructions", systemPrompt, "Instructions for this request:"));
+			}
 			const messages = conversation(context.messages);
 			const users = messages.filter((candidate): candidate is UserMessage => candidate.role === "user");
 			const others = messages.filter((candidate) => candidate.role !== "user");
-			if (others.length > 0) blocks.push(tagged("conversation-history", transcriptOf(messages).text, "The conversation:"));
-			else for (const user of users) blocks.push(...userBlocks(user, info.capabilities.image));
+			if (others.length > 0) {
+				blocks.push(tagged("conversation-history", transcriptOf(messages).text, "The conversation:"));
+			} else {
+				for (const user of users) {
+					blocks.push(...userBlocks(user, info.capabilities.image));
+				}
+			}
 			stream.push({ type: "start", partial: message });
 			let contextUsed: number | undefined;
 			const result = await client.prompt({
@@ -500,15 +494,19 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 				payload: { sessionId, prompt: blocks },
 				signal,
 				onUpdate: (update) => {
-					if (update.type === "agent_message_chunk") writer.append("text", update.text);
-					else if (update.type === "usage_update") {
+					if (update.type === "agent_message_chunk") {
+						writer.append("text", update.text);
+					} else if (update.type === "usage_update") {
 						contextUsed = update.used;
-						if (update.size !== undefined) reportedWindows.set(model.id, update.size);
+						if (update.size !== undefined) {
+							reportedWindows.set(model.id, update.size);
+						}
 					}
 				},
 			});
-			if (result.kind === "aborted") writer.fail("aborted", "Request was aborted");
-			else {
+			if (result.kind === "aborted") {
+				writer.fail("aborted", "Request was aborted");
+			} else {
 				const usage = zeroUsage();
 				addUsage(usage, result.usage, contextUsed);
 				finishTurn(writer, agent, result.stopReason, usage);
@@ -568,14 +566,18 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			cwd = nextCwd;
 			turns.abortAll();
 			pendingSteers.clear();
-			for (const client of clients.values()) client.resetSession(nextCwd);
+			for (const client of clients.values()) {
+				client.resetSession(nextCwd);
+			}
 		},
 		agentFor: (modelId) => parseModelId(modelId, agents)?.agent.id,
 		awaitTool: turns.awaitTool,
 		commands: async (agentId) => (await clients.get(agentId)?.currentCommands()) ?? [],
 		dispose(): void {
 			turns.abortAll();
-			for (const client of clients.values()) client.dispose();
+			for (const client of clients.values()) {
+				client.dispose();
+			}
 			clients.clear();
 			sync.clear();
 			pendingSteers.clear();

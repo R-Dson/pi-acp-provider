@@ -40,7 +40,7 @@ export interface AcpAgentConfig {
 	/** Display name in the model picker and error messages. */
 	name: string;
 	command: string;
-	args: string[];
+	args: Array<string>;
 	env: Record<string, string>;
 	/** `authenticate` method to use when the agent reports `auth_required`. */
 	authMethod: string | undefined;
@@ -54,7 +54,7 @@ export interface AcpAgentConfig {
 }
 
 export interface AcpProviderConfig {
-	agents: AcpAgentConfig[];
+	agents: Array<AcpAgentConfig>;
 	autoApproveTools: boolean;
 	/** Bounds `initialize`, `session/new`, and session setting changes. */
 	handshakeTimeoutMs: number;
@@ -128,50 +128,80 @@ export function presetFor(command: string): AgentPreset {
 	return Object.hasOwn(AGENT_PRESETS, name) ? (AGENT_PRESETS[name] ?? {}) : {};
 }
 
-const isStringArray = (value: unknown): value is string[] =>
+const isStringArray = (value: unknown): value is Array<string> =>
 	Array.isArray(value) && value.every((item) => typeof item === "string");
 
 function parseStringRecord(value: unknown): Record<string, string> | undefined {
-	if (!isRecord(value)) return undefined;
+	if (!isRecord(value)) {
+		return undefined;
+	}
 	const entries = Object.entries(value);
 	const strings = entries.filter((entry): entry is [string, string] => typeof entry[1] === "string");
 	return strings.length === entries.length ? Object.fromEntries(strings) : undefined;
 }
 
 function parseAgent(value: unknown): AcpAgentSettings | undefined {
-	if (!isRecord(value) || typeof value.command !== "string" || !value.command) return undefined;
+	if (!isRecord(value) || typeof value.command !== "string" || !value.command) {
+		return undefined;
+	}
 	const agent: AcpAgentSettings = { command: value.command };
-	if (typeof value.name === "string" && value.name) agent.name = value.name;
-	if (isStringArray(value.args)) agent.args = value.args;
+	if (typeof value.name === "string" && value.name) {
+		agent.name = value.name;
+	}
+	if (isStringArray(value.args)) {
+		agent.args = value.args;
+	}
 	const env = parseStringRecord(value.env);
-	if (env) agent.env = env;
-	if (typeof value.authMethod === "string" && value.authMethod) agent.authMethod = value.authMethod;
+	if (env) {
+		agent.env = env;
+	}
+	if (typeof value.authMethod === "string" && value.authMethod) {
+		agent.authMethod = value.authMethod;
+	}
 	const piTools = oneOf(["off", "both", "pi"] as const, value.piTools);
-	if (piTools) agent.piTools = piTools;
+	if (piTools) {
+		agent.piTools = piTools;
+	}
 	const mcpTransport = oneOf(["stdio", "http"] as const, value.mcpTransport);
-	if (mcpTransport) agent.mcpTransport = mcpTransport;
+	if (mcpTransport) {
+		agent.mcpTransport = mcpTransport;
+	}
 	const systemPrompt = oneOf(["off", "prompt", "session"] as const, value.systemPrompt);
-	if (systemPrompt) agent.systemPrompt = systemPrompt;
-	if (isRecord(value.sessionMeta)) agent.sessionMeta = value.sessionMeta;
-	if (isRecord(value.ownToolsOffMeta)) agent.ownToolsOffMeta = value.ownToolsOffMeta;
+	if (systemPrompt) {
+		agent.systemPrompt = systemPrompt;
+	}
+	if (isRecord(value.sessionMeta)) {
+		agent.sessionMeta = value.sessionMeta;
+	}
+	if (isRecord(value.ownToolsOffMeta)) {
+		agent.ownToolsOffMeta = value.ownToolsOffMeta;
+	}
 	return agent;
 }
 
 /** Keeps only well-typed keys; invalid agents and values are dropped. */
 export function parseSettings(value: unknown): AcpSettings {
-	if (!isRecord(value)) return {};
+	if (!isRecord(value)) {
+		return {};
+	}
 	const settings: AcpSettings = {};
 	if (isRecord(value.agents)) {
-		const agents = Object.entries(value.agents).flatMap(([id, raw]): [string, AcpAgentSettings][] => {
+		const agents = Object.entries(value.agents).flatMap(([id, raw]): Array<[string, AcpAgentSettings]> => {
 			const agent = parseAgent(raw);
 			return id && agent ? [[id, agent]] : [];
 		});
 		settings.agents = Object.fromEntries(agents);
 	}
-	if (typeof value.autoApproveTools === "boolean") settings.autoApproveTools = value.autoApproveTools;
-	if (typeof value.nativeTools === "boolean") settings.nativeTools = value.nativeTools;
+	if (typeof value.autoApproveTools === "boolean") {
+		settings.autoApproveTools = value.autoApproveTools;
+	}
+	if (typeof value.nativeTools === "boolean") {
+		settings.nativeTools = value.nativeTools;
+	}
 	const timeout = value.handshakeTimeoutMs;
-	if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) settings.handshakeTimeoutMs = timeout;
+	if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
+		settings.handshakeTimeoutMs = timeout;
+	}
 	return settings;
 }
 
@@ -203,10 +233,14 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 export function deepMerge(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
 	const merged: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(base)) {
-		if (!isUnsafeKey(key)) merged[key] = value;
+		if (!isUnsafeKey(key)) {
+			merged[key] = value;
+		}
 	}
 	for (const [key, value] of Object.entries(override)) {
-		if (isUnsafeKey(key)) continue;
+		if (isUnsafeKey(key)) {
+			continue;
+		}
 		const current = Object.hasOwn(merged, key) ? merged[key] : undefined;
 		merged[key] = isRecord(current) && isRecord(value) ? deepMerge(current, value) : value;
 	}

@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import type { AssistantMessage, AssistantMessageEvent, Message, Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { piToolRef, type AcpProviderHandle, type AcpProviderOptions } from "../src/provider.ts";
+import { piToolRef } from "../src/provider.ts";
+import type { AcpProviderHandle, AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
 import { flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
@@ -25,7 +26,7 @@ let clock = Date.now();
 const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
 
 /** One provider call with Pi's `tools` (default: echo); returns the final event, which must be `done`. */
-async function step(handle: AcpProviderHandle, messages: Message[], systemPrompt?: string, options: Record<string, unknown> & { tools?: Tool[] } = {}) {
+async function step(handle: AcpProviderHandle, messages: Array<Message>, systemPrompt?: string, options: Record<string, unknown> & { tools?: Array<Tool> } = {}) {
 	const { tools = [echoTool], ...streamOptions } = options;
 	const context = normalizeContext({ ...(systemPrompt ? { systemPrompt } : {}), tools, messages });
 	const last = (await collect(handle.provider.streamSimple(model(handle), context, streamOptions))).at(-1);
@@ -34,23 +35,25 @@ async function step(handle: AcpProviderHandle, messages: Message[], systemPrompt
 }
 
 /** Answers every tool call of `message` the way Pi would: echo runs, acp_tool waits on the agent. */
-async function answerTools(handle: AcpProviderHandle, message: AssistantMessage): Promise<Message[]> {
-	const results: Message[] = [];
+async function answerTools(handle: AcpProviderHandle, message: AssistantMessage): Promise<Array<Message>> {
+	const results: Array<Message> = [];
 	for (const block of message.content) {
-		if (block.type !== "toolCall") continue;
+		if (block.type !== "toolCall") {
+			continue;
+		}
 		const content =
 			block.name === "echo"
 				? [{ type: "text" as const, text: `echoed ${(block.arguments as { text: string }).text}` }]
 				: toToolResult(await handle.awaitTool(block.id, undefined, () => {})).content;
-		results.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content, isError: false, timestamp: ++clock } as Message);
+		results.push({ role: "toolResult", toolCallId: block.id, toolName: block.name, content, isError: false, timestamp: ++clock });
 	}
 	return results;
 }
 
 for (const transport of ["stdio", "http"] as const) {
-	test(`a Pi tool called over ${transport} MCP runs as a Pi tool call and its result reaches the agent`, async () => {
+	void test(`a Pi tool called over ${transport} MCP runs as a Pi tool call and its result reaches the agent`, async () => {
 		const handle = makeProvider([agent({ mcpTransport: transport, env: transport === "http" ? { FAKE_MCP_HTTP: "1" } : {} })]);
-		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 		const first = await step(handle, messages);
 		assert.equal(first.stopReason, "toolUse");
 		const calls = first.content.filter((block) => block.type === "toolCall");
@@ -74,8 +77,11 @@ async function withTmpdir<T>(dir: string, body: () => Promise<T>): Promise<T> {
 	try {
 		return await body();
 	} finally {
-		if (saved === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = saved;
+		if (saved === undefined) {
+			delete process.env.TMPDIR;
+		} else {
+			process.env.TMPDIR = saved;
+		}
 	}
 }
 
@@ -84,9 +90,9 @@ for (const [knob, label, call] of [
 	["FAKE_MCP_CANCEL", "cancelled its MCP call", /CALL<<<The tool call was cancelled\.>>>/],
 	["FAKE_MCP_GIVEUP", "ended the turn without waiting", /CALL<<<error:gave up>>>/],
 ] as const) {
-	test(`a Pi tool result after the agent ${label} ends the turn with the agent's text`, async () => {
+	void test(`a Pi tool result after the agent ${label} ends the turn with the agent's text`, async () => {
 		const handle = makeProvider([agent({ env: { [knob]: "1" } })]);
-		const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+		const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 		const first = await step(handle, messages);
 		assert.equal(first.stopReason, "toolUse");
 		// Pi is still running the tool when the agent stops waiting for it.
@@ -100,22 +106,24 @@ for (const [knob, label, call] of [
 }
 
 /** Streams `messages` and aborts on the first thinking delta; returns the aborted message. */
-async function abortedStep(handle: AcpProviderHandle, messages: Message[]): Promise<AssistantMessage> {
+async function abortedStep(handle: AcpProviderHandle, messages: Array<Message>): Promise<AssistantMessage> {
 	const controller = new AbortController();
 	const context = normalizeContext({ tools: [echoTool], messages });
 	let last: AssistantMessageEvent | undefined;
 	for await (const event of handle.provider.streamSimple(model(handle), context, { signal: controller.signal })) {
 		last = event;
-		if (event.type === "thinking_delta") controller.abort();
+		if (event.type === "thinking_delta") {
+			controller.abort();
+		}
 	}
 	assert.ok(last?.type === "error" && last.reason === "aborted", `expected aborted, got ${JSON.stringify(last)}`);
 	return last.error;
 }
 
-test("aborting Pi's run while it runs a Pi tool call aborts the ACP turn and answers the MCP request with an error", async () => {
+void test("aborting Pi's run while it runs a Pi tool call aborts the ACP turn and answers the MCP request with an error", async () => {
 	const handle = makeProvider([agent()]);
 	const controller = new AbortController();
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages, undefined, { signal: controller.signal });
 	assert.equal(first.stopReason, "toolUse");
 	const call = first.content.find((block) => block.type === "toolCall");
@@ -127,10 +135,10 @@ test("aborting Pi's run while it runs a Pi tool call aborts the ACP turn and ans
 	assert.match(next, /^ECHO\[sess-1\]<<<ECHO CALLREPORT after>>> CANCELLEDCALL<<<The turn ended before Pi ran this tool\.>>>$/);
 });
 
-test("a turn spanning several Pi messages leaves no abort listener on Pi's signal once it ends", async () => {
+void test("a turn spanning several Pi messages leaves no abort listener on Pi's signal once it ends", async () => {
 	const handle = makeProvider([agent()]);
 	const controller = new AbortController();
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages, undefined, { signal: controller.signal });
 	assert.equal(first.stopReason, "toolUse");
 	messages.push(first, ...(await answerTools(handle, first)));
@@ -138,15 +146,15 @@ test("a turn spanning several Pi messages leaves no abort listener on Pi's signa
 	assert.equal(getEventListeners(controller.signal, "abort").length, 0);
 });
 
-test("a cancelled prompt's late updates, permission requests and MCP calls stay out of the next turn", async () => {
-	const asked: string[] = [];
+void test("a cancelled prompt's late updates, permission requests and MCP calls stay out of the next turn", async () => {
+	const asked: Array<string> = [];
 	const handle = makeProvider([agent({ env: { FAKE_CANCEL_LAG: "200" } })], {
 		permissionPolicy: async (request) => {
 			asked.push(request.title);
 			return { outcome: "selected", optionId: "allow" };
 		},
 	});
-	const messages: Message[] = [user("SLOW work")];
+	const messages: Array<Message> = [user("SLOW work")];
 	messages.push(await abortedStep(handle, messages), user("ECHO next"));
 	const next = await step(handle, messages);
 	assert.equal(next.stopReason, "stop");
@@ -158,8 +166,8 @@ test("a cancelled prompt's late updates, permission requests and MCP calls stay 
 });
 
 for (const transport of ["stdio", "http"] as const) {
-	test(`a session whose cancel never drains is replaced and its later ${transport} MCP, permission and update traffic is refused`, async () => {
-		const asked: string[] = [];
+	void test(`a session whose cancel never drains is replaced and its later ${transport} MCP, permission and update traffic is refused`, async () => {
+		const asked: Array<string> = [];
 		const handle = makeProvider(
 			[agent({ mcpTransport: transport, env: { FAKE_IGNORE_CANCEL: "1", ...(transport === "http" ? { FAKE_MCP_HTTP: "1" } : {}) } })],
 			{
@@ -170,7 +178,7 @@ for (const transport of ["stdio", "http"] as const) {
 				},
 			},
 		);
-		const messages: Message[] = [user("SLOW work")];
+		const messages: Array<Message> = [user("SLOW work")];
 		messages.push(await abortedStep(handle, messages), user("ECHO next"));
 		const next = await step(handle, messages);
 		assert.equal(next.stopReason, "stop");
@@ -186,7 +194,7 @@ for (const transport of ["stdio", "http"] as const) {
 /** A provider whose permission policy records each request's title and allows it. */
 function recordingProvider(
 	env: Record<string, string>,
-	asked: string[],
+	asked: Array<string>,
 	overrides: Partial<AcpAgentConfig> = {},
 	extra: Omit<AcpProviderOptions, "config" | "permissionPolicy"> = {},
 ) {
@@ -200,8 +208,8 @@ function recordingProvider(
 }
 
 /** Runs one MCPCALL turn that asks permission for its echo call; returns the final reply text. */
-async function askedEchoTurn(handle: AcpProviderHandle, tools?: Tool[]): Promise<string> {
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
+async function askedEchoTurn(handle: AcpProviderHandle, tools?: Array<Tool>): Promise<string> {
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
 	const first = await step(handle, messages, undefined, tools ? { tools } : {});
 	assert.equal(first.stopReason, "toolUse");
 	messages.push(first, ...(await answerTools(handle, first)));
@@ -210,19 +218,19 @@ async function askedEchoTurn(handle: AcpProviderHandle, tools?: Tool[]): Promise
 
 const shoutTool: Tool = { name: "shout", description: "Shouts text", parameters: Type.Object({ text: Type.String() }) };
 
-test("a permission request naming one served Pi tool for a call reported as another goes to the policy", async () => {
-	const asked: string[] = [];
+void test("a permission request naming one served Pi tool for a call reported as another goes to the policy", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_MCP_NAME: "mcp__pi__echo", FAKE_PERMISSION_NAME: "mcp__pi__shout" }, asked);
 	const text = await askedEchoTurn(handle, [echoTool, shoutTool]);
 	assert.match(text, /PERM<<<allow>>> TOOLS<<<echo,shout>>> RESULT<<<echoed hi>>>/);
 	assert.deepEqual(asked, ["mcp__pi__echo"]);
 });
 
-test("a structurally named Pi tool call shown as a native row is approved without the policy", async () => {
-	const asked: string[] = [];
+void test("a structurally named Pi tool call shown as a native row is approved without the policy", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_MCP_TITLE: "Run something", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, {}, { nativeTools: () => true });
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
-	const names: string[] = [];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
+	const names: Array<string> = [];
 	for (let index = 0; index < 5; index++) {
 		const message = await step(handle, messages);
 		names.push(...message.content.flatMap((block) => (block.type === "toolCall" ? [block.name] : [])));
@@ -243,8 +251,8 @@ for (const [label, env] of [
 	["the structured name the tool call was reported with", { FAKE_MCP_NAME: "mcp__pi__echo", FAKE_PERMISSION_TITLE: "Echo" }],
 	["both structured fields of the request, agreeing", { FAKE_PERMISSION_NAME: "mcp__pi__echo", FAKE_PERMISSION_META_NAME: "mcp__pi__echo" }],
 ] as const) {
-	test(`a live Pi tool call named by ${label} is approved without the policy`, async () => {
-		const asked: string[] = [];
+	void test(`a live Pi tool call named by ${label} is approved without the policy`, async () => {
+		const asked: Array<string> = [];
 		const text = await askedEchoTurn(recordingProvider(env, asked));
 		assert.match(text, /PERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
 		assert.deepEqual(asked, []);
@@ -258,19 +266,19 @@ for (const [label, env, title] of [
 	["whose ACP name and Claude tool name disagree", { FAKE_PERMISSION_NAME: "mcp__pi__echo", FAKE_PERMISSION_META_NAME: "Bash" }, "mcp__pi__echo"],
 	["whose call was reported with disagreeing ACP and Claude tool names", { FAKE_MCP_NAME: "mcp__pi__echo", FAKE_MCP_META_NAME: "Bash" }, "mcp__pi__echo"],
 ] as const) {
-	test(`a permission request for a Pi tool call ${label} goes to the policy`, async () => {
-		const asked: string[] = [];
+	void test(`a permission request for a Pi tool call ${label} goes to the policy`, async () => {
+		const asked: Array<string> = [];
 		const text = await askedEchoTurn(recordingProvider(env, asked));
 		assert.match(text, /PERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
 		assert.deepEqual(asked, [title]);
 	});
 }
 
-test("a pending call whose waiting row Pi's handoff of another call ended is still approved by its structured name", async () => {
-	const asked: string[] = [];
+void test("a pending call whose waiting row Pi's handoff of another call ended is still approved by its structured name", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, {}, { nativeTools: () => true });
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"} OVERLAP')];
-	const rows: string[] = [];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"} OVERLAP')];
+	const rows: Array<string> = [];
 	for (let index = 0; index < 5; index++) {
 		const message = await step(handle, messages);
 		messages.push(message);
@@ -281,40 +289,44 @@ test("a pending call whose waiting row Pi's handoff of another call ended is sti
 			return;
 		}
 		const results = await answerTools(handle, message);
-		for (const result of results) if (result.role === "toolResult" && result.toolName === "acp_tool") rows.push(JSON.stringify(result.content));
+		for (const result of results) {
+			if (result.role === "toolResult" && result.toolName === "acp_tool") {
+				rows.push(JSON.stringify(result.content));
+			}
+		}
 		messages.push(...results);
 	}
 	assert.fail("the turn did not end");
 });
 
-test("a Pi-looking permission request without a reported, pending tool call goes to the policy", async () => {
-	const asked: string[] = [];
+void test("a Pi-looking permission request without a reported, pending tool call goes to the policy", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Read pi/notes.md", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, { piTools: "both" });
 	const message = await step(handle, [user("PERMISSION")]);
 	assert.match(textOf(message), /\[approved=allow\]/);
 	assert.deepEqual(asked, ["Read pi/notes.md"]);
 });
 
-test("a Pi-named permission request on a session without Pi's MCP server goes to the policy", { skip: process.platform === "win32" }, async () => {
-	const asked: string[] = [];
+void test("a Pi-named permission request on a session without Pi's MCP server goes to the policy", { skip: process.platform === "win32" }, async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked);
 	const message = await withTmpdir(join(tmpdir(), `missing-${process.pid}`), () => step(handle, [user('MCPCALL:echo:{"text":"hi"} ASKPERM')]));
 	assert.match(textOf(message), /NO-MCP-SERVER/);
 	assert.deepEqual(asked, ["mcp__pi__echo"]);
 });
 
-test("a Pi-named permission request from an isolated request is rejected without asking the policy", async () => {
-	const asked: string[] = [];
+void test("a Pi-named permission request from an isolated request is rejected without asking the policy", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked);
 	const message = await step(handle, [user("PERMISSION summarize")], undefined, { cacheRetention: "none" });
 	assert.match(textOf(message), /\[approved=deny\]/);
 	assert.deepEqual(asked, []);
 });
 
-test("an unrecognized report of a Pi tool call that Pi mirrors does not block the call", async () => {
+void test("an unrecognized report of a Pi tool call that Pi mirrors does not block the call", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_MCP_TITLE: "Run something" } })], { nativeTools: () => true });
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
-	const names: string[] = [];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
+	const names: Array<string> = [];
 	for (let index = 0; index < 5; index++) {
 		const message = await step(handle, messages);
 		names.push(...message.content.flatMap((block) => (block.type === "toolCall" ? [block.name] : [])));
@@ -329,13 +341,13 @@ test("an unrecognized report of a Pi tool call that Pi mirrors does not block th
 	assert.fail("the turn did not end");
 });
 
-test("pi tools off: no MCP server is offered", async () => {
+void test("pi tools off: no MCP server is offered", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })]);
 	const message = await step(handle, [user("SESSIONINFO")]);
 	assert.deepEqual(JSON.parse(textOf(message)).mcpServers, []);
 });
 
-test("pi mode merges the agent's tool switch into the session meta; both mode does not", async () => {
+void test("pi mode merges the agent's tool switch into the session meta; both mode does not", async () => {
 	const off = { vendor: { tools: [] } };
 	const piOnly = makeProvider([agent({ piTools: "pi", ownToolsOffMeta: off, sessionMeta: { vendor: { allowed: ["mcp__pi"] } } })]);
 	const piInfo = JSON.parse(textOf(await step(piOnly, [user("SESSIONINFO")])));
@@ -347,7 +359,7 @@ test("pi mode merges the agent's tool switch into the session meta; both mode do
 
 const missingTmpdir = () => join(tmpdir(), `pi-acp-missing-${process.pid}`);
 
-test("a Pi-tools-only agent ends the turn when Pi's MCP server cannot start, and the next turn retries it", { skip: process.platform === "win32" }, async () => {
+void test("a Pi-tools-only agent ends the turn when Pi's MCP server cannot start, and the next turn retries it", { skip: process.platform === "win32" }, async () => {
 	const off = { vendor: { tools: [] } };
 	const handle = makeProvider([agent({ piTools: "pi", ownToolsOffMeta: off })]);
 	const context = normalizeContext({ tools: [echoTool], messages: [user("SESSIONINFO")] });
@@ -361,9 +373,9 @@ test("a Pi-tools-only agent ends the turn when Pi's MCP server cannot start, and
 	assert.deepEqual(info._meta, off);
 });
 
-test("a used session opened while Pi's MCP server was down is replaced, with Pi's tools and a seed, once it is up", { skip: process.platform === "win32" }, async () => {
+void test("a used session opened while Pi's MCP server was down is replaced, with Pi's tools and a seed, once it is up", { skip: process.platform === "win32" }, async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("SESSIONINFO")];
+	const messages: Array<Message> = [user("SESSIONINFO")];
 	const down = await withTmpdir(missingTmpdir(), () => step(handle, messages));
 	assert.deepEqual(JSON.parse(textOf(down)).mcpServers, [], "a piTools: both agent goes on without Pi's tools");
 	messages.push(down, user("ECHO two"));
@@ -375,9 +387,9 @@ test("a used session opened while Pi's MCP server was down is replaced, with Pi'
 	assert.equal(info.mcpServers[0]?.name, "pi", "the new session has Pi's MCP server");
 });
 
-test("another agent's session with the same id does not vouch for a session opened without Pi's tools", { skip: process.platform === "win32" }, async () => {
+void test("another agent's session with the same id does not vouch for a session opened without Pi's tools", { skip: process.platform === "win32" }, async () => {
 	const handle = makeProvider([agent(), agent({ id: "other", name: "Other agent" })]);
-	const run = async (agentId: string, messages: Message[]) => {
+	const run = async (agentId: string, messages: Array<Message>) => {
 		const target = handle.provider.getModels().find((candidate) => candidate.id === agentId);
 		assert.ok(target);
 		const last = (await collect(handle.provider.streamSimple(target, normalizeContext({ tools: [echoTool], messages })))).at(-1);
@@ -394,16 +406,16 @@ test("another agent's session with the same id does not vouch for a session open
 	assert.equal(JSON.parse(textOf(again)).mcpServers[0]?.name, "pi", "the first agent left its unwired sess-1");
 });
 
-test("http transport falls back to stdio when the agent does not advertise it", async () => {
+void test("http transport falls back to stdio when the agent does not advertise it", async () => {
 	const handle = makeProvider([agent({ mcpTransport: "http" })]);
 	const info = JSON.parse(textOf(await step(handle, [user("SESSIONINFO")])));
 	assert.equal(info.mcpServers[0].type, undefined);
 	assert.equal(info.mcpServers[0].name, "pi");
 });
 
-test("prompt mode: the system prompt goes in front of the first prompt only", async () => {
+void test("prompt mode: the system prompt goes in front of the first prompt only", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages, "SYSTEM-RULES");
 	assert.match(textOf(first), /<system-instructions>[\s\S]*SYSTEM-RULES[\s\S]*<\/system-instructions>ECHO one/);
 	messages.push(first, user("ECHO two"));
@@ -414,27 +426,27 @@ test("prompt mode: the system prompt goes in front of the first prompt only", as
 	assert.match(textOf(third), /updated its instructions[\s\S]*NEW-RULES/);
 });
 
-test("session mode: the system prompt goes on session/new when the agent supports it", async () => {
+void test("session mode: the system prompt goes on session/new when the agent supports it", async () => {
 	const handle = makeProvider([agent({ systemPrompt: "session", env: { FAKE_SYSPROMPT: "1" } })]);
-	const messages: Message[] = [user("SESSIONINFO")];
+	const messages: Array<Message> = [user("SESSIONINFO")];
 	const info = JSON.parse(textOf(await step(handle, messages, "SYSTEM-RULES")));
 	assert.deepEqual(info.systemPrompt, { mode: "append", content: [{ type: "text", text: "SYSTEM-RULES" }] });
 	const echo = await step(handle, [...messages, user("ECHO x")], "SYSTEM-RULES");
 	assert.doesNotMatch(textOf(echo), /system-instructions/);
 });
 
-test("session mode falls back to the prompt when the agent does not advertise it", async () => {
+void test("session mode falls back to the prompt when the agent does not advertise it", async () => {
 	const handle = makeProvider([agent({ systemPrompt: "session" })]);
 	assert.match(textOf(await step(handle, [user("ECHO x")], "SYSTEM-RULES")), /<system-instructions>/);
 });
 
-test("every queued user message is sent, in order", async () => {
+void test("every queued user message is sent, in order", async () => {
 	const handle = makeProvider([agent()]);
 	const message = await step(handle, [user("ECHO first"), user("second"), user("third")]);
 	assert.match(textOf(message), /ECHO first\s*second\s*third>>>/);
 });
 
-test("history the session has not seen is sent as a transcript", async () => {
+void test("history the session has not seen is sent as a transcript", async () => {
 	const handle = makeProvider([agent()]);
 	const other: Message = {
 		role: "assistant",
@@ -445,14 +457,14 @@ test("history the session has not seen is sent as a transcript", async () => {
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "stop",
 		timestamp: ++clock,
-	} as Message;
+	};
 	const text = textOf(await step(handle, [user("earlier question"), other, user("ECHO now")]));
 	assert.match(text, /<conversation-history>[\s\S]*\[user\]\nearlier question[\s\S]*\[assistant\]\nanswer from another model[\s\S]*<\/conversation-history>ECHO now/);
 });
 
-test("a continued conversation sends only the new message; a rewritten one starts a new session", async () => {
+void test("a continued conversation sends only the new message; a rewritten one starts a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	const session = /ECHO\[(.+?)\]/.exec(textOf(first))?.[1];
 	messages.push(first, user("ECHO two"));
@@ -460,16 +472,16 @@ test("a continued conversation sends only the new message; a rewritten one start
 	assert.equal(/ECHO\[(.+?)\]/.exec(second)?.[1], session);
 	assert.doesNotMatch(second, /conversation-history/);
 	// A tree jump back to the start: the session's reply is gone from Pi's history.
-	const branched = textOf(await step(handle, [messages[0]!, { ...(first as AssistantMessage), timestamp: ++clock }, user("ECHO other")]));
+	const branched = textOf(await step(handle, [messages[0]!, { ...(first), timestamp: ++clock }, user("ECHO other")]));
 	assert.notEqual(/ECHO\[(.+?)\]/.exec(branched)?.[1], session);
 	assert.match(branched, /<conversation-history>[\s\S]*ECHO one/);
 });
 
 const sessionOf = (message: AssistantMessage) => /ECHO\[(.+?)\]/.exec(textOf(message))?.[1];
 
-test("a fork that keeps an earlier reply but drops the latest one starts a new session seeded up to the fork", async () => {
+void test("a fork that keeps an earlier reply but drops the latest one starts a new session seeded up to the fork", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("ECHO two"));
 	const second = await step(handle, messages);
@@ -481,9 +493,9 @@ test("a fork that keeps an earlier reply but drops the latest one starts a new s
 	assert.doesNotMatch(forked.prompt, /ECHO two/);
 });
 
-test("a fork that drops an aborted latest reply and its user starts a new session", async () => {
+void test("a fork that drops an aborted latest reply and its user starts a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("SLOW two"));
 	messages.push(await abortAtText(handle, messages));
@@ -493,9 +505,9 @@ test("a fork that drops an aborted latest reply and its user starts a new sessio
 	assert.doesNotMatch(forked.prompt, /SLOW two/);
 });
 
-test("a context edit that drops a user a later request still held starts a new session", async () => {
+void test("a context edit that drops a user a later request still held starts a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	messages.push(await step(handle, messages), user("ECHO two"));
 	messages.push(await step(handle, messages), user("ECHO three"));
 	const third = await step(handle, messages);
@@ -505,9 +517,9 @@ test("a context edit that drops a user a later request still held starts a new s
 	assert.notEqual(sessionOf(edited.message), "sess-1");
 });
 
-test("a context edit that drops a seeded foreign reply a later request still held starts a new session", async () => {
+void test("a context edit that drops a seeded foreign reply a later request still held starts a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("earlier question"), foreignReply("answer from another model"), user("ECHO two")];
+	const messages: Array<Message> = [user("earlier question"), foreignReply("answer from another model"), user("ECHO two")];
 	const second = await step(handle, messages);
 	assert.match(textOf(second), /^ECHO\[sess-1\]<<<<conversation-history>[\s\S]*answer from another model/);
 	messages.push(second, user("ECHO three"));
@@ -519,9 +531,9 @@ test("a context edit that drops a seeded foreign reply a later request still hel
 	assert.match(edited.prompt, /^<conversation-history>\n[^\n]*\n\n\[user\]\nearlier question\n\n\[user\]\nECHO two\n\n\[assistant\]\nECHO\[sess-1\]/, "the seed goes from the first user straight to the next one");
 });
 
-test("user messages a context handler adds for one request only do not start a new session", async () => {
+void test("user messages a context handler adds for one request only do not start a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("ECHO two"));
 	const injected = await step(handle, [messages[0]!, user("one-shot note in history"), first, messages[2]!, user("one-shot note after")]);
@@ -531,9 +543,9 @@ test("user messages a context handler adds for one request only do not start a n
 	assert.match(next, /^ECHO\[sess-1\]<<<ECHO three>>>$/);
 });
 
-test("an assistant reply a context handler adds for one request only does not start a new session", async () => {
+void test("an assistant reply a context handler adds for one request only does not start a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("ECHO two"));
 	const injected = await step(handle, [messages[0]!, foreignReply("one-shot synthetic reply"), first, messages[2]!]);
@@ -543,11 +555,11 @@ test("an assistant reply a context handler adds for one request only does not st
 	assert.match(next, /^ECHO\[sess-1\]<<<ECHO three>>>$/);
 });
 
-test("seeded replies the transcript left out do not count as removed history", async () => {
+void test("seeded replies the transcript left out do not count as removed history", async () => {
 	const handle = makeProvider([agent()]);
 	const huge = foreignReply(`HUGE ${"x".repeat(130_000)}`);
 	const thinking = { ...(foreignReply("") as AssistantMessage), content: [{ type: "thinking", thinking: "hidden thoughts" }] } as Message;
-	const messages: Message[] = [user("earlier question"), huge, thinking, foreignReply("answer from another model"), user("ECHO two")];
+	const messages: Array<Message> = [user("earlier question"), huge, thinking, foreignReply("answer from another model"), user("ECHO two")];
 	const second = await step(handle, messages);
 	assert.match(textOf(second), /^ECHO\[sess-1\]<<<<conversation-history>[\s\S]*\[2 earlier message\(s\) omitted\][\s\S]*answer from another model/);
 	assert.doesNotMatch(textOf(second), /HUGE|hidden thoughts/);
@@ -559,9 +571,9 @@ test("seeded replies the transcript left out do not count as removed history", a
 	assert.match(edited, /^ECHO\[sess-1\]<<<ECHO four>>>$/);
 });
 
-test("compaction, which replaces the first message, starts a new session", async () => {
+void test("compaction, which replaces the first message, starts a new session", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one")];
+	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("ECHO two"));
 	const second = await step(handle, messages);
@@ -571,18 +583,18 @@ test("compaction, which replaces the first message, starts a new session", async
 	assert.match(compacted.prompt, /^<conversation-history>[\s\S]*summary of the conversation so far[\s\S]*<\/conversation-history>\nECHO three$/);
 });
 
-test("steering reaches the running turn with _session/steering before the tool result", async () => {
+void test("steering reaches the running turn with _session/steering before the tool result", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1" } })]);
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>/);
 });
 
-test("without steering support, a steer rides on the Pi tool result", async () => {
+void test("without steering support, a steer rides on the Pi tool result", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
 	const last = textOf(await step(handle, messages));
@@ -590,9 +602,9 @@ test("without steering support, a steer rides on the Pi tool result", async () =
 	assert.doesNotMatch(last, /STEERED/);
 });
 
-test("without steering support, a steer's image rides on the Pi tool result as an MCP image", async () => {
+void test("without steering support, a steer's image rides on the Pi tool result as an MCP image", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	const steer: Message = {
 		role: "user",
@@ -607,9 +619,9 @@ test("without steering support, a steer's image rides on the Pi tool result as a
 	assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>\|\[image:image\/png\]>>>/);
 });
 
-test("a steer after the agent's own tool call is sent as the next prompt once the turn ends", async () => {
+void test("a steer after the agent's own tool call is sent as the next prompt once the turn ends", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
-	const messages: Message[] = [user("hello")];
+	const messages: Array<Message> = [user("hello")];
 	const first = await step(handle, messages);
 	assert.equal(first.stopReason, "toolUse");
 	messages.push(first, ...(await answerTools(handle, first)), user("ECHO follow-up"));
@@ -621,8 +633,8 @@ test("a steer after the agent's own tool call is sent as the next prompt once th
 const LATE_STEER = /^Delivered late: [^\n]*\nSTEER-LATE\n/;
 
 /** Runs the agent's own tool turn of `first`, then queues the steer `steer` behind it. */
-async function queueSteer(handle: AcpProviderHandle, first: string, steer: string | Message = "STEER-LATE"): Promise<Message[]> {
-	const messages: Message[] = [user(first)];
+async function queueSteer(handle: AcpProviderHandle, first: string, steer: string | Message = "STEER-LATE"): Promise<Array<Message>> {
+	const messages: Array<Message> = [user(first)];
 	const reply = await step(handle, messages);
 	assert.equal(reply.stopReason, "toolUse");
 	messages.push(reply, ...(await answerTools(handle, reply)), typeof steer === "string" ? user(steer) : steer);
@@ -630,12 +642,14 @@ async function queueSteer(handle: AcpProviderHandle, first: string, steer: strin
 }
 
 /** Streams `messages` and aborts on the first text delta; returns the aborted message. */
-async function abortAtText(handle: AcpProviderHandle, messages: Message[]): Promise<AssistantMessage> {
+async function abortAtText(handle: AcpProviderHandle, messages: Array<Message>): Promise<AssistantMessage> {
 	const controller = new AbortController();
 	let last: AssistantMessageEvent | undefined;
 	for await (const event of handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal })) {
 		last = event;
-		if (event.type === "text_delta") controller.abort();
+		if (event.type === "text_delta") {
+			controller.abort();
+		}
 	}
 	assert.ok(last?.type === "error" && last.reason === "aborted", `expected aborted, got ${JSON.stringify(last)}`);
 	return last.error;
@@ -643,7 +657,7 @@ async function abortAtText(handle: AcpProviderHandle, messages: Message[]): Prom
 
 const occurrences = (text: string, part: string) => text.split(part).length - 1;
 
-test("a steer queued behind a turn that ends at max_tokens reaches the next prompt as a late user block", async () => {
+void test("a steer queued behind a turn that ends at max_tokens reaches the next prompt as a late user block", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "MAXTOKENS work");
 	const ended = await step(handle, messages);
@@ -656,7 +670,7 @@ test("a steer queued behind a turn that ends at max_tokens reaches the next prom
 	assert.equal(occurrences(next.prompt, "STEER-LATE"), 1);
 });
 
-test("a steer queued behind an aborted turn reaches the next prompt", async () => {
+void test("a steer queued behind an aborted turn reaches the next prompt", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "hello");
 	messages.push(await abortAtText(handle, messages), user("ECHO next"));
@@ -666,7 +680,7 @@ test("a steer queued behind an aborted turn reaches the next prompt", async () =
 	assert.equal(occurrences(next.prompt, "STEER-LATE"), 1);
 });
 
-test("a steer whose follow-up prompt the agent rejects reaches the next prompt exactly once", async () => {
+void test("a steer whose follow-up prompt the agent rejects reaches the next prompt exactly once", async () => {
 	const handle = makeProvider([agent({ piTools: "off", env: { FAKE_FAIL_PROMPT_N: "2" } })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "hello");
 	const rejected = await capture(handle, messages);
@@ -680,7 +694,7 @@ test("a steer whose follow-up prompt the agent rejects reaches the next prompt e
 	assert.equal((await capture(handle, messages)).prompt, "ECHO again");
 });
 
-test("a steer the agent rejected twice is dropped and the user is told", async () => {
+void test("a steer the agent rejected twice is dropped and the user is told", async () => {
 	const handle = makeProvider([agent({ piTools: "off", env: { FAKE_FAIL_PROMPT_N: "2,3" } })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "hello");
 	const first = await capture(handle, messages);
@@ -695,7 +709,7 @@ test("a steer the agent rejected twice is dropped and the user is told", async (
 	assert.equal(retry.prompt, "ECHO next");
 });
 
-test("a retry with no new user message sends a recovered steer once", async () => {
+void test("a retry with no new user message sends a recovered steer once", async () => {
 	const handle = makeProvider([agent({ piTools: "off", env: { FAKE_FAIL_PROMPT_N: "2" } })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "hello");
 	const rejected = await capture(handle, messages);
@@ -706,7 +720,7 @@ test("a retry with no new user message sends a recovered steer once", async () =
 	assert.match(retry.prompt, /^Delivered late: [^\n]*\nSTEER-LATE$/);
 });
 
-test("a retry with no new user message does not resend a dropped steer", async () => {
+void test("a retry with no new user message does not resend a dropped steer", async () => {
 	const handle = makeProvider([agent({ piTools: "off", env: { FAKE_FAIL_PROMPT_N: "2,3" } })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "hello");
 	const first = await capture(handle, messages);
@@ -720,7 +734,7 @@ test("a retry with no new user message does not resend a dropped steer", async (
 	assert.equal(third.prompt, "", "nothing reached the agent");
 });
 
-test("a steer pending when its session is replaced stays out of the new session's seed and follows it", async () => {
+void test("a steer pending when its session is replaced stays out of the new session's seed and follows it", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { cancelGraceMs: 300, nativeTools: () => true });
 	const messages = await queueSteer(handle, "IGNORE-CANCEL hello");
 	messages.push(await abortAtText(handle, messages), user("ECHO next"));
@@ -731,7 +745,7 @@ test("a steer pending when its session is replaced stays out of the new session'
 	assert.equal(occurrences(next.prompt, "STEER-LATE"), 1);
 });
 
-test("a pending steer a fork removed from Pi's branch is not sent", async () => {
+void test("a pending steer a fork removed from Pi's branch is not sent", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "MAXTOKENS work");
 	assert.equal((await step(handle, messages)).stopReason, "length");
@@ -740,9 +754,9 @@ test("a pending steer a fork removed from Pi's branch is not sent", async () => 
 	assert.doesNotMatch(forked.prompt, /STEER-LATE|Delivered late/);
 });
 
-test("isolated requests run in a separate agent process", async () => {
+void test("isolated requests run in a separate agent process", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })]);
-	const messages: Message[] = [user("ECHO main")];
+	const messages: Array<Message> = [user("ECHO main")];
 	const first = await step(handle, messages);
 	const summary = textOf(await step(handle, [user("ECHO summarize")], "SUMMARIZER", { cacheRetention: "none" }));
 	assert.match(summary, /SUMMARIZER[\s\S]*ECHO summarize/);
@@ -761,9 +775,9 @@ const foreignReply = (text: string): Message =>
 		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
 		stopReason: "stop",
 		timestamp: ++clock,
-	}) as Message;
+	});
 
-type Payload = { sessionId: string; prompt: { type: string; text?: string }[] };
+type Payload = { sessionId: string; prompt: Array<{ type: string; text?: string }> };
 
 /**
  * One provider call that records the prompt text it sends, after `hook` (an `onPayload` that may throw
@@ -771,12 +785,12 @@ type Payload = { sessionId: string; prompt: { type: string; text?: string }[] };
  */
 async function capture(
 	handle: AcpProviderHandle,
-	messages: Message[],
+	messages: Array<Message>,
 	systemPrompt?: string,
 	hook?: (payload: Payload) => Payload | void,
 	extra: Record<string, unknown> = {},
 ) {
-	const prompts: string[] = [];
+	const prompts: Array<string> = [];
 	const context = normalizeContext({ ...(systemPrompt ? { systemPrompt } : {}), tools: [echoTool], messages });
 	const options = {
 		...extra,
@@ -792,7 +806,7 @@ async function capture(
 }
 
 /** The M1 context: a system prompt, foreign history, and three queued users. */
-function retryContext(): Message[] {
+function retryContext(): Array<Message> {
 	return [user("earlier question"), foreignReply("FOREIGN-REPLY"), user("ECHO first"), user("second"), user("third")];
 }
 
@@ -803,7 +817,7 @@ function assertFullPrompt(prompt: string, extra = ""): void {
 	assert.ok(prompt.endsWith(`ECHO first\nsecond\nthird${extra}`), prompt);
 }
 
-async function assertThirdRequestIsBare(handle: AcpProviderHandle, messages: Message[], reply: AssistantMessage): Promise<void> {
+async function assertThirdRequestIsBare(handle: AcpProviderHandle, messages: Array<Message>, reply: AssistantMessage): Promise<void> {
 	messages.push(reply, user("ECHO fourth"));
 	const third = await capture(handle, messages, "SYSTEM-RULES");
 	assert.equal(third.message.stopReason, "stop");
@@ -814,15 +828,17 @@ async function assertThirdRequestIsBare(handle: AcpProviderHandle, messages: Mes
  * The request after a failed one: the same context (Pi retrying), or one that keeps the failed reply and
  * adds a user message, whose prompt must still carry the failed request's users as requests.
  */
-function afterFailure(messages: Message[], failed: AssistantMessage, keepFailed: boolean): string {
-	if (!keepFailed) return "";
+function afterFailure(messages: Array<Message>, failed: AssistantMessage, keepFailed: boolean): string {
+	if (!keepFailed) {
+		return "";
+	}
 	messages.push(failed, user("ECHO extra"));
 	return "\nECHO extra";
 }
 
 for (const keepFailed of [false, true]) {
 	const variant = keepFailed ? ", keeping the failed reply," : "";
-	test(`a prompt the agent rejects once is retried${variant} with the instructions, the history seed and every queued user`, async () => {
+	void test(`a prompt the agent rejects once is retried${variant} with the instructions, the history seed and every queued user`, async () => {
 		const handle = makeProvider([agent({ env: { FAKE_FAIL_PROMPT_N: "1" } })]);
 		const messages = retryContext();
 		const rejected = await capture(handle, messages, "SYSTEM-RULES");
@@ -835,7 +851,7 @@ for (const keepFailed of [false, true]) {
 		await assertThirdRequestIsBare(handle, messages, retry.message);
 	});
 
-	test(`a prompt dropped by a throwing onPayload hook is sent in full by the next request${variant}`, async () => {
+	void test(`a prompt dropped by a throwing onPayload hook is sent in full by the next request${variant}`, async () => {
 		const handle = makeProvider([agent()]);
 		const messages = retryContext();
 		const thrown = await capture(handle, messages, "SYSTEM-RULES", () => {
@@ -850,9 +866,9 @@ for (const keepFailed of [false, true]) {
 	});
 }
 
-test("a kept failed reply with nothing to show adds no history seed", async () => {
+void test("a kept failed reply with nothing to show adds no history seed", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_FAIL_PROMPT_N: "1" } })]);
-	const messages: Message[] = [user("ECHO first")];
+	const messages: Array<Message> = [user("ECHO first")];
 	const rejected = await capture(handle, messages);
 	assert.equal(rejected.message.stopReason, "error");
 	messages.push(rejected.message, user("ECHO second"));
@@ -865,7 +881,7 @@ test("a kept failed reply with nothing to show adds no history seed", async () =
  * A pending steer "ECHO same" with an image, then a request whose new user message has the same text
  * block: the image tells the two apart in what the agent gets next.
  */
-async function identicalSteerAndUser(handle: AcpProviderHandle): Promise<Message[]> {
+async function identicalSteerAndUser(handle: AcpProviderHandle): Promise<Array<Message>> {
 	const steer: Message = {
 		role: "user",
 		content: [
@@ -887,7 +903,7 @@ function withoutFirstSame(prompt: Payload["prompt"]): Payload["prompt"] {
 	return prompt.filter((block, index) => index !== first && !/^Delivered late/.test(block.text ?? ""));
 }
 
-test("a hook that keeps one of two identical blocks leaves the removed steer pending", async () => {
+void test("a hook that keeps one of two identical blocks leaves the removed steer pending", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await identicalSteerAndUser(handle);
 	const stripped = await capture(handle, messages, undefined, (payload) => {
@@ -900,7 +916,7 @@ test("a hook that keeps one of two identical blocks leaves the removed steer pen
 	assert.match(next.prompt, /^Delivered late: [^\n]*\nECHO same\n\[image\]\nECHO again$/, "only the steer is sent again");
 });
 
-test("a hook that rebuilds one of two identical blocks keeps the ambiguous steer pending", async () => {
+void test("a hook that rebuilds one of two identical blocks keeps the ambiguous steer pending", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await identicalSteerAndUser(handle);
 	const rebuilt = await capture(handle, messages, undefined, (payload) => ({
@@ -914,9 +930,9 @@ test("a hook that rebuilds one of two identical blocks keeps the ambiguous steer
 	assert.doesNotMatch(next.prompt, /conversation-history/);
 });
 
-test("a user message a hook left out of an answered prompt reaches the next one as a user block", async () => {
+void test("a user message a hook left out of an answered prompt reaches the next one as a user block", async () => {
 	const handle = makeProvider([agent()]);
-	const messages: Message[] = [user("ECHO one"), user("two")];
+	const messages: Array<Message> = [user("ECHO one"), user("two")];
 	const partial = await capture(handle, messages, undefined, (payload) => {
 		payload.prompt.splice(0, payload.prompt.length, ...payload.prompt.filter((block) => block.text !== "two"));
 	});
@@ -929,12 +945,12 @@ test("a user message a hook left out of an answered prompt reaches the next one 
 	assert.equal((await capture(handle, messages)).prompt, "ECHO four");
 });
 
-test("a history seed a hook removed from two answered prompts reaches the third once", async () => {
+void test("a history seed a hook removed from two answered prompts reaches the third once", async () => {
 	const handle = makeProvider([agent()]);
 	const stripSeed = (payload: Payload): void => {
 		payload.prompt.splice(0, payload.prompt.length, ...payload.prompt.filter((block) => !/<conversation-history>/.test(block.text ?? "")));
 	};
-	const messages: Message[] = [user("earlier question"), foreignReply("FOREIGN-REPLY"), user("ECHO one")];
+	const messages: Array<Message> = [user("earlier question"), foreignReply("FOREIGN-REPLY"), user("ECHO one")];
 	for (const [index, next] of ["ECHO two", "ECHO three"].entries()) {
 		const stripped = await capture(handle, messages, undefined, stripSeed);
 		assert.equal(stripped.message.stopReason, "stop");
@@ -947,7 +963,7 @@ test("a history seed a hook removed from two answered prompts reaches the third 
 	assert.equal((await capture(handle, messages)).prompt, "ECHO four");
 });
 
-test("content an onPayload hook removes from the prompt is sent again with the next one", async () => {
+void test("content an onPayload hook removes from the prompt is sent again with the next one", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })], { nativeTools: () => true });
 	const messages = await queueSteer(handle, "MAXTOKENS work");
 	const ended = await step(handle, messages);
@@ -965,14 +981,14 @@ test("content an onPayload hook removes from the prompt is sent again with the n
 	assert.match(next.prompt, /\nECHO again$/);
 });
 
-test("cache-warming requests do not reach the agent", async () => {
+void test("cache-warming requests do not reach the agent", async () => {
 	const handle = makeProvider([agent({ command: "/nonexistent/agent" })]);
 	const message = await step(handle, [user("hi")], undefined, { maxTokens: 1, disableContinuation: true });
 	assert.equal(message.stopReason, "stop");
 	assert.deepEqual(message.content, []);
 });
 
-test("two messages with identical timestamps and lengths are both delivered without collision", async () => {
+void test("two messages with identical timestamps and lengths are both delivered without collision", async () => {
 	const handle = makeProvider([agent({ piTools: "off" })]);
 	const sameStamp = ++clock;
 	const first: Message = { role: "user", content: [{ type: "text", text: "ECHO alpha" }], timestamp: sameStamp };
@@ -981,15 +997,15 @@ test("two messages with identical timestamps and lengths are both delivered with
 	assert.match(textOf(reply), /ECHO alpha/);
 	// Same role, same millisecond timestamp, exact same character length, different content.
 	const second: Message = { role: "user", content: [{ type: "text", text: "ECHO omega" }], timestamp: sameStamp };
-	const messages: Message[] = [first, reply, second];
+	const messages: Array<Message> = [first, reply, second];
 	const next = await capture(handle, messages);
 	assert.equal(next.message.stopReason, "stop");
 	assert.equal(next.prompt, "ECHO omega");
 });
 
-test("MCP disconnect during Pi tool execution settles cleanly and keeps the session usable", async () => {
+void test("MCP disconnect during Pi tool execution settles cleanly and keeps the session usable", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_MCP_DROP: "1" } })], { nativeTools: () => true });
-	const messages: Message[] = [user('MCPCALL:echo:{"text":"hi"}')];
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	assert.equal(first.stopReason, "toolUse");
 	const call = first.content.find((block) => block.type === "toolCall");
@@ -1004,7 +1020,7 @@ test("MCP disconnect during Pi tool execution settles cleanly and keeps the sess
 		details: {},
 		isError: false,
 		timestamp: ++clock,
-	} as Message);
+	});
 	const second = await step(handle, messages);
 	assert.equal(second.stopReason, "stop");
 	assert.match(textOf(second), /MCP-DROPPED/);
@@ -1014,15 +1030,15 @@ test("MCP disconnect during Pi tool execution settles cleanly and keeps the sess
 	assert.match(textOf(third), /ECHO still alive/);
 });
 
-test("MCP tool loadout changes during a session update tools/list and notify stdio clients", async () => {
+void test("MCP tool loadout changes during a session update tools/list and notify stdio clients", async () => {
 	const extraTool: Tool = {
 		name: "ping",
 		description: "Pings",
 		parameters: Type.Object({}),
 	};
 	const handle = makeProvider([agent({ mcpTransport: "stdio" })]);
-	const messages: Message[] = [user("MCPLIST first")];
-	const runWithTools = async (tools: Tool[]) => {
+	const messages: Array<Message> = [user("MCPLIST first")];
+	const runWithTools = async (tools: Array<Tool>) => {
 		const context = normalizeContext({ tools, messages });
 		const last = (await collect(handle.provider.streamSimple(model(handle), context, {}))).at(-1);
 		assert.ok(last?.type === "done");
@@ -1040,7 +1056,7 @@ test("MCP tool loadout changes during a session update tools/list and notify std
 	assert.match(textOf(third), /MCPLIST<<<names=ping;changed=2>>>/);
 });
 
-test("top-level combinators are flattened for MCP, with the constraint in the description", () => {
+void test("top-level combinators are flattened for MCP, with the constraint in the description", () => {
 	const { schema, note } = flattenRootCombinators({
 		type: "object",
 		properties: { mode: { type: "string" } },
@@ -1055,7 +1071,7 @@ test("top-level combinators are flattened for MCP, with the constraint in the de
 	assert.deepEqual(toMcpTool(echoTool)?.inputSchema, { type: "object", properties: { text: { type: "string" } }, required: ["text"] });
 });
 
-test("Pi tool calls are recognized in each agent's naming", () => {
+void test("Pi tool calls are recognized in each agent's naming", () => {
 	assert.equal(piToolRef("mcp__pi__echo_secret", undefined), "echo_secret");
 	assert.equal(piToolRef(undefined, "mcp.pi.echo_secret"), "echo_secret");
 	assert.equal(piToolRef(undefined, "mcp_pi.echo_secret"), "echo_secret");
@@ -1066,8 +1082,8 @@ test("Pi tool calls are recognized in each agent's naming", () => {
 	}
 });
 
-test("two conversations of one agent each list, approve and call their own Pi tools", async () => {
-	const asked: string[] = [];
+void test("two conversations of one agent each list, approve and call their own Pi tools", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_MCP_NAME: "mcp__pi__alpha", FAKE_PERMISSION_NAME: "mcp__pi__alpha" }, asked);
 	const alpha: Tool = { ...echoTool, name: "alpha" };
 	const beta: Tool = { ...echoTool, name: "beta" };
@@ -1075,7 +1091,7 @@ test("two conversations of one agent each list, approve and call their own Pi to
 	const gate = new Promise<void>((resolve) => (release = resolve));
 	let paused: () => void = () => {};
 	const reached = new Promise<void>((resolve) => (paused = resolve));
-	const messages: Message[] = [user('MCPCALL:alpha:{"text":"a"} ASKPERM')];
+	const messages: Array<Message> = [user('MCPCALL:alpha:{"text":"a"} ASKPERM')];
 	const first = step(handle, messages, undefined, {
 		tools: [alpha],
 		sessionId: "conv-a",
@@ -1100,16 +1116,16 @@ test("two conversations of one agent each list, approve and call their own Pi to
 		content: [{ type: "text", text: "alpha ran" }],
 		isError: false,
 		timestamp: ++clock,
-	} as Message);
+	});
 	const last = await step(handle, messages, undefined, { tools: [alpha], sessionId: "conv-a" });
 	assert.match(textOf(last), /PERM<<<allow>>> TOOLS<<<alpha>>> RESULT<<<alpha ran>>>/);
 	assert.deepEqual(asked, [], "conversation a's own tool is approved without the policy");
 });
 
-test("a pending steer stays with its conversation while a sibling conversation of the agent runs", async () => {
+void test("a pending steer stays with its conversation while a sibling conversation of the agent runs", async () => {
 	const handle = makeProvider([agent()]);
 	const conversationA = { sessionId: "conv-a" };
-	const messages: Message[] = [user("ECHO one"), user("two")];
+	const messages: Array<Message> = [user("ECHO one"), user("two")];
 	const partial = await capture(handle, messages, undefined, (payload) => {
 		payload.prompt.splice(0, payload.prompt.length, ...payload.prompt.filter((block) => block.text !== "two"));
 	}, conversationA);
@@ -1121,15 +1137,15 @@ test("a pending steer stays with its conversation while a sibling conversation o
 	assert.match(next.prompt, /^Delivered late: [^\n]*\ntwo\nECHO three$/);
 });
 
-test("after a respawn reuses a session id, a turn parked at a native tool call does not capture the new session's calls", async () => {
-	const asked: string[] = [];
+void test("after a respawn reuses a session id, a turn parked at a native tool call does not capture the new session's calls", async () => {
+	const asked: Array<string> = [];
 	const handle = recordingProvider({ FAKE_MCP_NAME: "mcp__pi__echo", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, {}, { nativeTools: () => true });
-	const parked: Message[] = [user("SLOW go a")];
+	const parked: Array<Message> = [user("SLOW go a")];
 	const opening = await step(handle, parked, undefined, { sessionId: "conv-a" });
 	assert.equal(opening.stopReason, "toolUse");
 	const mirrored = opening.content.at(-1);
 	assert.ok(mirrored?.type === "toolCall" && mirrored.name === "acp_tool");
-	const crashing: Message[] = [user("CRASH now")];
+	const crashing: Array<Message> = [user("CRASH now")];
 	const crashCall = await step(handle, crashing, undefined, { sessionId: "conv-b" });
 	assert.equal(crashCall.stopReason, "toolUse");
 	// WHY: the continuation ends only once the turn settles, which is when the agent's exit is seen.
@@ -1138,7 +1154,7 @@ test("after a respawn reuses a session id, a turn parked at a native tool call d
 	assert.ok(crashed?.type === "error");
 	assert.match(crashed.error.errorMessage ?? "", /exited unexpectedly/);
 
-	const fresh: Message[] = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
+	const fresh: Array<Message> = [user('MCPCALL:echo:{"text":"hi"} ASKPERM')];
 	const call = await step(handle, fresh, undefined, { sessionId: "conv-c" });
 	assert.equal(call.stopReason, "toolUse", textOf(call));
 	fresh.push(call, ...(await answerTools(handle, call)));

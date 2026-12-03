@@ -1,20 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import { request as httpRequest } from "node:http";
+import type { IncomingMessage } from "node:http";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { PiMcpServer, flattenRootCombinators, toMcpTool, type McpCall, type PiMcpServerOptions } from "../src/mcp-server.ts";
+import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
+import type { McpCall, PiMcpServerOptions } from "../src/mcp-server.ts";
 
-const servers: PiMcpServer[] = [];
+const servers: Array<PiMcpServer> = [];
 test.afterEach(() => {
-	for (const server of servers.splice(0)) server.dispose();
+	for (const server of servers.splice(0)) {
+		server.dispose();
+	}
 });
 
-async function startServer(calls: McpCall[] = [], options: Partial<PiMcpServerOptions> = {}): Promise<PiMcpServer> {
+async function startServer(calls: Array<McpCall> = [], options: Partial<PiMcpServerOptions> = {}): Promise<PiMcpServer> {
 	const server = new PiMcpServer({
 		tools: () => [{ name: "echo", description: "Echoes", inputSchema: { type: "object" } }],
 		call: async (call) => {
@@ -40,7 +44,7 @@ async function post(url: string, token: string): Promise<number> {
 	return response.status;
 }
 
-test("http MCP answers only a minted, unrevoked nonce of the agent in the path, with that session's token", async () => {
+void test("http MCP answers only a minted, unrevoked nonce of the agent in the path, with that session's token", async () => {
 	const server = await startServer();
 	const nonce = server.mint("a");
 	const entry = server.serverFor("a", "http", nonce);
@@ -67,18 +71,24 @@ async function oversized(url: string, headers: Record<string, string>, sent: num
 	request.on("error", () => {});
 	const responded = once(request, "response") as Promise<[IncomingMessage]>;
 	const closed = once(request, "close");
-	if (sent > 0) request.write("x".repeat(sent));
-	else request.flushHeaders();
+	if (sent > 0) {
+		request.write("x".repeat(sent));
+	} else {
+		request.flushHeaders();
+	}
 	const timeout = setTimeout(() => request.destroy(new Error("no answer")), 2000);
 	const [response] = await responded;
 	response.resume();
-	if (waitClose) await closed;
-	else request.destroy();
+	if (waitClose) {
+		await closed;
+	} else {
+		request.destroy();
+	}
 	clearTimeout(timeout);
 	return { status: response.statusCode, finished: request.writableFinished };
 }
 
-test("http MCP answers 413 to a declared oversized body without reading it, and closes the connection", async () => {
+void test("http MCP answers 413 to a declared oversized body without reading it, and closes the connection", async () => {
 	const server = await startServer([], { maxRequestBytes: 1024 });
 	const endpoint = httpEndpoint(server);
 	const reply = await oversized(endpoint.url, endpoint.headers, 0, 100 * 1024 * 1024);
@@ -87,7 +97,7 @@ test("http MCP answers 413 to a declared oversized body without reading it, and 
 	assert.equal((await endpoint.send(listTools)).status, 200);
 });
 
-test("http MCP answers 413 once a chunked body passes the cap, and closes the connection", async () => {
+void test("http MCP answers 413 once a chunked body passes the cap, and closes the connection", async () => {
 	const server = await startServer([], { maxRequestBytes: 1024 });
 	const endpoint = httpEndpoint(server);
 	const reply = await oversized(endpoint.url, endpoint.headers, 2048);
@@ -95,7 +105,7 @@ test("http MCP answers 413 once a chunked body passes the cap, and closes the co
 	assert.equal(reply.finished, false, "answered before the client ended the body");
 });
 
-test("http MCP refuses an oversized body only after authentication", async () => {
+void test("http MCP refuses an oversized body only after authentication", async () => {
 	const server = await startServer([], { maxRequestBytes: 1024 });
 	const endpoint = httpEndpoint(server);
 	const reply = await oversized(endpoint.url, { ...endpoint.headers, authorization: "Bearer wrong" }, 0, 100 * 1024 * 1024, false);
@@ -111,13 +121,13 @@ function helloFor(server: PiMcpServer, agentId: string, nonce: string) {
 }
 
 /** Writes each of `writes` to the relay socket, 20 ms apart; reports whether the server closed the connection within 300 ms, and its replies. */
-async function rawRelay(server: PiMcpServer, writes: string[]) {
+async function rawRelay(server: PiMcpServer, writes: Array<string>) {
 	const entry = server.serverFor("a", "stdio", "unused");
 	assert.ok("args" in entry);
 	const socket = connect(entry.args[1]!);
 	await once(socket, "connect");
 	socket.on("error", () => {});
-	const replies: Record<string, any>[] = [];
+	const replies: Array<Record<string, any>> = [];
 	createInterface({ input: socket }).on("line", (reply) => replies.push(JSON.parse(reply))).on("error", () => {});
 	const closed = once(socket, "close").then(() => true);
 	for (const data of writes) {
@@ -132,7 +142,7 @@ async function rawRelay(server: PiMcpServer, writes: string[]) {
 const line = (message: unknown) => `${JSON.stringify(message)}\n`;
 const paddedList = (bytes: number) => ({ ...listTools, params: { pad: "x".repeat(bytes) } });
 
-test("stdio MCP refuses another agent's token and closes an oversized handshake line", async () => {
+void test("stdio MCP refuses another agent's token and closes an oversized handshake line", async () => {
 	const server = await startServer([], { maxRequestBytes: 1024 });
 	const nonce = server.mint("a");
 	const otherHello = helloFor(server, "b", server.mint("b"));
@@ -148,7 +158,7 @@ test("stdio MCP refuses another agent's token and closes an oversized handshake 
 	assert.equal(good.closed, false);
 });
 
-test("stdio MCP applies the request limit, not the handshake limit, to a request coalesced with the handshake", async () => {
+void test("stdio MCP applies the request limit, not the handshake limit, to a request coalesced with the handshake", async () => {
 	const server = await startServer([], { maxRequestBytes: 16 * 1024 });
 	const hello = helloFor(server, "a", server.mint("a"));
 	const request = JSON.stringify(paddedList(8 * 1024));
@@ -158,7 +168,7 @@ test("stdio MCP applies the request limit, not the handshake limit, to a request
 	assert.ok(reply.replies[0]?.result, "the request over the handshake limit is answered");
 });
 
-test("stdio MCP closes the connection on a completed line over the cap without answering it", async () => {
+void test("stdio MCP closes the connection on a completed line over the cap without answering it", async () => {
 	const server = await startServer([], { maxRequestBytes: 1024 });
 	const hello = helloFor(server, "a", server.mint("a"));
 	const inOneChunk = await rawRelay(server, [line(hello) + line(paddedList(4096))]);
@@ -170,7 +180,7 @@ test("stdio MCP closes the connection on a completed line over the cap without a
 	assert.deepEqual(acrossChunks.replies, []);
 });
 
-test("http MCP refuses a request whose nonce was revoked while its body uploaded", async () => {
+void test("http MCP refuses a request whose nonce was revoked while its body uploaded", async () => {
 	const server = await startServer();
 	const nonce = server.mint("a");
 	const entry = server.serverFor("a", "http", nonce);
@@ -217,7 +227,7 @@ const callEcho = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", pa
 
 /** Records unhandled rejections while `body` runs, so a crash of Pi's process shows up as a test failure. */
 async function withoutUnhandledRejections(body: () => Promise<void>): Promise<void> {
-	const rejections: unknown[] = [];
+	const rejections: Array<unknown> = [];
 	const listener = (reason: unknown) => rejections.push(reason);
 	process.on("unhandledRejection", listener);
 	try {
@@ -243,18 +253,24 @@ function pendingCalls() {
 
 /** Calls with `{ quick: true }` succeed at once; others stay pending until aborted. `started` lists every call that began. */
 function controlledCalls() {
-	const started: McpCall[] = [];
-	const waiters: (() => void)[] = [];
+	const started: Array<McpCall> = [];
+	const waiters: Array<() => void> = [];
 	const call = (mcpCall: McpCall) => {
 		started.push(mcpCall);
-		for (const waiter of waiters.splice(0)) waiter();
-		if (mcpCall.arguments.quick === true) return Promise.resolve({ content: [{ type: "text" as const, text: "quick" }] });
+		for (const waiter of waiters.splice(0)) {
+			waiter();
+		}
+		if (mcpCall.arguments.quick === true) {
+			return Promise.resolve({ content: [{ type: "text" as const, text: "quick" }] });
+		}
 		return new Promise<never>((_resolve, reject) => {
 			mcpCall.signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true });
 		});
 	};
 	const startedCount = async (count: number) => {
-		while (started.length < count) await new Promise<void>((resolve) => waiters.push(resolve));
+		while (started.length < count) {
+			await new Promise<void>((resolve) => waiters.push(resolve));
+		}
 	};
 	return { call, started, startedCount };
 }
@@ -266,7 +282,9 @@ function rawPost(url: string, headers: Record<string, string>, body: unknown) {
 	const responded = once(request, "response").then(async (args) => {
 		const response = args[0] as IncomingMessage;
 		let text = "";
-		for await (const chunk of response) text += chunk;
+		for await (const chunk of response) {
+			text += chunk;
+		}
 		return { status: response.statusCode, json: JSON.parse(text) as Record<string, any> };
 	});
 	responded.catch(() => {});
@@ -276,18 +294,18 @@ function rawPost(url: string, headers: Record<string, string>, body: unknown) {
 
 const callWith = (id: number, args: Record<string, unknown>) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "echo", arguments: args } });
 
-test("http MCP answers 400 with a JSON-RPC parse error to malformed JSON and keeps serving", async () => {
+void test("http MCP answers 400 with a JSON-RPC parse error to malformed JSON and keeps serving", async () => {
 	const server = await startServer();
 	const endpoint = httpEndpoint(server);
 	await withoutUnhandledRejections(async () => {
 		const response = await fetch(endpoint.url, { method: "POST", headers: endpoint.headers, body: "{\"jsonrpc\": \"2.0\", ", signal: AbortSignal.timeout(2000) });
 		assert.equal(response.status, 400);
-		assert.equal(((await response.json()) as Record<string, any>).error?.code, -32700);
+		assert.equal(((await response.json()) as Record<string, any>).error?.code, -32_700);
 	});
 	assert.equal((await endpoint.send(listTools)).status, 200);
 });
 
-test("http MCP refuses a tools/call whose id is already running in the MCP session", { timeout: 5000 }, async () => {
+void test("http MCP refuses a tools/call whose id is already running in the MCP session", { timeout: 5000 }, async () => {
 	const calls = controlledCalls();
 	const server = await startServer([], { call: calls.call });
 	const endpoint = httpEndpoint(server);
@@ -295,14 +313,14 @@ test("http MCP refuses a tools/call whose id is already running in the MCP sessi
 	const first = endpoint.send(callWith(7, {}), init.session!);
 	await calls.startedCount(1);
 	const duplicate = await endpoint.send(callWith(7, {}), init.session!);
-	assert.equal(duplicate.json?.error?.code, -32600);
+	assert.equal(duplicate.json?.error?.code, -32_600);
 	assert.equal(calls.started.length, 1, "the duplicate never reaches Pi");
 	assert.equal((await endpoint.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }, init.session!)).status, 202);
 	assert.ok(calls.started[0]!.signal.aborted, "the first call is still the one cancelled by its id");
 	assert.equal((await first).json?.result?.isError, true);
 });
 
-test("http MCP aborts only the calls of the POST whose client went away", { timeout: 5000 }, async () => {
+void test("http MCP aborts only the calls of the POST whose client went away", { timeout: 5000 }, async () => {
 	const calls = controlledCalls();
 	const server = await startServer([], { call: calls.call });
 	const endpoint = httpEndpoint(server);
@@ -322,7 +340,7 @@ test("http MCP aborts only the calls of the POST whose client went away", { time
 	assert.ok(calls.started[2]!.signal.aborted);
 });
 
-test("http MCP answers 400 to a malformed agent path and keeps serving", async () => {
+void test("http MCP answers 400 to a malformed agent path and keeps serving", async () => {
 	const server = await startServer();
 	const endpoint = httpEndpoint(server);
 	await withoutUnhandledRejections(async () => {
@@ -332,7 +350,7 @@ test("http MCP answers 400 to a malformed agent path and keeps serving", async (
 	assert.equal((await endpoint.send(listTools)).status, 200);
 });
 
-test("http MCP survives a client that aborts mid-upload", async () => {
+void test("http MCP survives a client that aborts mid-upload", async () => {
 	const server = await startServer();
 	const endpoint = httpEndpoint(server);
 	await withoutUnhandledRejections(async () => {
@@ -345,7 +363,7 @@ test("http MCP survives a client that aborts mid-upload", async () => {
 	assert.equal((await endpoint.send(listTools)).status, 200);
 });
 
-test("http and stdio MCP answer a throwing handler with a JSON-RPC error", async () => {
+void test("http and stdio MCP answer a throwing handler with a JSON-RPC error", async () => {
 	const server = await startServer([], {
 		tools: () => {
 			throw new Error("boom");
@@ -355,27 +373,27 @@ test("http and stdio MCP answer a throwing handler with a JSON-RPC error", async
 	await withoutUnhandledRejections(async () => {
 		const reply = await endpoint.send(listTools);
 		assert.equal(reply.status, 200);
-		assert.equal(reply.json?.error?.code, -32603);
+		assert.equal(reply.json?.error?.code, -32_603);
 		const stdio = await relay(server, "a", endpoint.nonce, endpoint.nonce);
-		assert.equal((stdio.replies[0] as Record<string, any> | undefined)?.error?.code, -32603);
+		assert.equal((stdio.replies[0] as Record<string, any> | undefined)?.error?.code, -32_603);
 		stdio.socket.destroy();
 	});
 });
 
-test("http MCP cancels a call from a separate POST of the same MCP session", async () => {
+void test("http MCP cancels a call from a separate POST of the same MCP session", async () => {
 	const pending = pendingCalls();
 	const server = await startServer([], { call: pending.call });
 	const endpoint = httpEndpoint(server);
 	const init = await endpoint.send(initialize);
 	assert.ok(init.session, "initialize issues an Mcp-Session-Id");
-	const reply = endpoint.send(callEcho(7), init.session!);
+	const reply = endpoint.send(callEcho(7), init.session);
 	const call = await pending.running;
-	assert.equal((await endpoint.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }, init.session!)).status, 202);
+	assert.equal((await endpoint.send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } }, init.session)).status, 202);
 	assert.ok(call.signal.aborted);
 	assert.equal((await reply).json?.result?.isError, true);
 });
 
-test("http MCP aborts a call in flight when its nonce is revoked", async () => {
+void test("http MCP aborts a call in flight when its nonce is revoked", async () => {
 	const pending = pendingCalls();
 	const server = await startServer([], { call: pending.call });
 	const endpoint = httpEndpoint(server);
@@ -388,7 +406,7 @@ test("http MCP aborts a call in flight when its nonce is revoked", async () => {
 	assert.equal((await endpoint.send(listTools, init.session!)).status, 403);
 });
 
-test("http MCP DELETE aborts the MCP session's calls and ends the session", async () => {
+void test("http MCP DELETE aborts the MCP session's calls and ends the session", async () => {
 	const pending = pendingCalls();
 	const server = await startServer([], { call: pending.call });
 	const endpoint = httpEndpoint(server);
@@ -402,7 +420,7 @@ test("http MCP DELETE aborts the MCP session's calls and ends the session", asyn
 	assert.equal((await endpoint.send(listTools)).status, 200, "a request without a session");
 });
 
-test("http MCP answers 404 to a request whose MCP session was deleted while its body uploaded", async () => {
+void test("http MCP answers 404 to a request whose MCP session was deleted while its body uploaded", async () => {
 	const server = await startServer();
 	const endpoint = httpEndpoint(server);
 	const init = await endpoint.send(initialize);
@@ -429,7 +447,7 @@ async function relay(server: PiMcpServer, agentId: string, nonce: string, sessio
 	const closed = once(socket, "close");
 	const lines = createInterface({ input: socket });
 	lines.on("error", () => {});
-	const replies: unknown[] = [];
+	const replies: Array<unknown> = [];
 	lines.on("line", (line) => replies.push(JSON.parse(line)));
 	socket.write(`${JSON.stringify({ token: env.PI_MCP_TOKEN, agent: env.PI_MCP_AGENT, session })}\n`);
 	socket.write(`${JSON.stringify(listTools)}\n`);
@@ -438,7 +456,7 @@ async function relay(server: PiMcpServer, agentId: string, nonce: string, sessio
 	return { socket, closed, replies };
 }
 
-test("stdio MCP refuses a wrong nonce and closes a connection once its nonce is revoked", async () => {
+void test("stdio MCP refuses a wrong nonce and closes a connection once its nonce is revoked", async () => {
 	const server = await startServer();
 	const nonce = server.mint("a");
 	const wrong = await relay(server, "a", nonce, "f".repeat(32));
@@ -454,7 +472,7 @@ test("stdio MCP refuses a wrong nonce and closes a connection once its nonce is 
 
 const serverHandles = () => process.getActiveResourcesInfo().filter((name) => name === "TCPServerWrap" || name === "PipeServerWrap").length;
 
-test("disposing a pending start rejects it and leaves no listener or socket directory", { skip: process.platform === "win32" }, async () => {
+void test("disposing a pending start rejects it and leaves no listener or socket directory", { skip: process.platform === "win32" }, async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-acp-dispose-"));
 	const saved = process.env.TMPDIR;
 	process.env.TMPDIR = dir;
@@ -474,20 +492,23 @@ test("disposing a pending start rejects it and leaves no listener or socket dire
 		assert.equal(serverHandles(), before, "no transport is left listening");
 		assert.deepEqual(readdirSync(dir), [], "no socket directory is left behind");
 	} finally {
-		if (saved === undefined) delete process.env.TMPDIR;
-		else process.env.TMPDIR = saved;
+		if (saved === undefined) {
+			delete process.env.TMPDIR;
+		} else {
+			process.env.TMPDIR = saved;
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-test("http MCP rejects trailing path segments with 404", async () => {
+void test("http MCP rejects trailing path segments with 404", async () => {
 	const server = await startServer();
 	const endpoint = httpEndpoint(server);
 	const response = await endpoint.send(listTools, undefined, "POST", `${endpoint.url}/extra`);
 	assert.equal(response.status, 404);
 });
 
-test("stdio MCP aborts an in-flight call on disconnect and synchronously on revoke", async () => {
+void test("stdio MCP aborts an in-flight call on disconnect and synchronously on revoke", async () => {
 	const calls = controlledCalls();
 	const server = await startServer([], { call: calls.call });
 
@@ -513,7 +534,7 @@ test("stdio MCP aborts an in-flight call on disconnect and synchronously on revo
 	await conn2.closed;
 });
 
-test("flattenRootCombinators handles nested combinators, conflicting properties, unsafe keys, and cyclic schemas", () => {
+void test("flattenRootCombinators handles nested combinators, conflicting properties, unsafe keys, and cyclic schemas", () => {
 	const nested: Record<string, unknown> = {
 		type: "object",
 		properties: { shared: { type: "string", description: "root wins" } },
