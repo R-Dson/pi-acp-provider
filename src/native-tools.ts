@@ -29,7 +29,6 @@ export type AcpToolDetails = {
 	status: ToolCallStatus | "unknown";
 	diffs: { path: string; diff: string; created: boolean }[];
 	output: string;
-	terminals: string[];
 };
 
 /** What the agent last reported about one call. */
@@ -71,40 +70,31 @@ function formatJson(value: unknown): string {
 }
 
 function contentBlocksText(items: readonly unknown[]): string {
-	const texts: string[] = [];
-	for (const item of items) {
-		if (!isRecord(item)) continue;
-		if (item.type === "text" && typeof item.text === "string" && item.text) {
-			texts.push(item.text);
-		} else if (item.type === "content" && isRecord(item.content) && item.content.type === "text" && typeof item.content.text === "string" && item.content.text) {
-			texts.push(item.content.text);
-		}
-	}
-	return texts.join("\n");
+	return items
+		.map((item) => {
+			const block = isRecord(item) && item.type === "content" ? item.content : item;
+			return isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : "";
+		})
+		.filter(Boolean)
+		.join("\n");
 }
 
 function rawOutputText(rawOutput: unknown): string {
 	if (rawOutput === undefined || rawOutput === null) return "";
-	if (typeof rawOutput === "string") return rawOutput;
-	if (typeof rawOutput === "number" || typeof rawOutput === "boolean") return String(rawOutput);
-	if (Array.isArray(rawOutput)) {
-		if (rawOutput.length === 0) return "";
-		return contentBlocksText(rawOutput) || formatJson(rawOutput);
+	if (typeof rawOutput === "string" || typeof rawOutput === "number" || typeof rawOutput === "boolean") return String(rawOutput);
+	if (Array.isArray(rawOutput)) return rawOutput.length === 0 ? "" : contentBlocksText(rawOutput) || formatJson(rawOutput);
+	if (!isRecord(rawOutput)) return "";
+	if (typeof rawOutput.output === "string") return rawOutput.output;
+	if (typeof rawOutput.text === "string") return rawOutput.text;
+	if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
+		return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
 	}
-	if (isRecord(rawOutput)) {
-		if (typeof rawOutput.output === "string") return rawOutput.output;
-		if (typeof rawOutput.text === "string") return rawOutput.text;
-		if (typeof rawOutput.stdout === "string" || typeof rawOutput.stderr === "string") {
-			return [rawOutput.stdout, rawOutput.stderr].filter((part): part is string => typeof part === "string" && part.length > 0).join("\n");
-		}
-		if (typeof rawOutput.content === "string") return rawOutput.content;
-		if (Array.isArray(rawOutput.content)) {
-			const text = contentBlocksText(rawOutput.content);
-			if (text) return text;
-		}
-		if (Object.keys(rawOutput).length > 0) return formatJson(rawOutput);
+	if (typeof rawOutput.content === "string") return rawOutput.content;
+	if (Array.isArray(rawOutput.content)) {
+		const text = contentBlocksText(rawOutput.content);
+		if (text) return text;
 	}
-	return "";
+	return Object.keys(rawOutput).length > 0 ? formatJson(rawOutput) : "";
 }
 
 function cap(text: string): string {
@@ -122,7 +112,6 @@ export function toToolResult(state: AcpToolState, partial = false) {
 		status: state.status ?? "unknown",
 		diffs: state.content.diffs.map(toDetailDiff),
 		output,
-		terminals: state.content.terminals,
 	};
 	const lines = [
 		...state.content.diffs.map((diff) => `${diff.oldText === null ? "created" : "edited"} ${diff.path}`),
@@ -160,9 +149,9 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			const paths = (args.locations ?? []).map((location) => (location.line ? `${location.path}:${location.line}` : location.path));
 			const shownPaths = paths.filter((path) => !args.title?.includes(path));
 			if (shownPaths.length > 0) text += ` ${theme.fg("muted", shownPaths.join(", "))}`;
-				if (context.expanded && args.input !== undefined) {
-					text += `\n${theme.fg("muted", formatJson(args.input))}`;
-				}
+			if (context.expanded && args.input !== undefined) {
+				text += `\n${theme.fg("muted", formatJson(args.input))}`;
+			}
 			return new Text(text, 0, 0);
 		},
 		renderResult(result, { expanded, isPartial }, theme) {

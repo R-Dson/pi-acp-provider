@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
+import { fakePath } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -92,7 +92,7 @@ test("no configured agents warns once at startup", () =>
 
 test("each agent gets a command that completes and runs its advertised slash commands", () =>
 	withSettings(
-		{ acp: { agents: { fake: { command: process.execPath, args: [fileURLToPath(new URL("./fake-agent.mjs", import.meta.url))] } } } },
+		{ acp: { agents: { fake: { command: process.execPath, args: [fakePath] } } } },
 		async () => {
 			const { pi, providers, handlers, commands, sent, models } = makeFakePi();
 			acpExtension(pi);

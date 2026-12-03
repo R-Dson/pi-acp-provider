@@ -9,7 +9,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance } from "./acp-client.ts";
 import { errorMessage, type AcpSelect, type AcpSessionConfig } from "./acp.ts";
-import type { AcpAgentConfig, AcpProviderConfig } from "./config.ts";
+import type { AcpAgentConfig } from "./config.ts";
 
 export const ACP_PROVIDER_ID = "acp";
 const ACP_API = "acp";
@@ -69,12 +69,15 @@ export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentCon
 	return owner ? { agent: owner, modelId: id.slice(slash + 1) } : undefined;
 }
 
-export function createModelCatalog(
-	options: { config: AcpProviderConfig },
-	agents: ReadonlyMap<string, AcpAgentConfig>,
-	getClient: (agent: AcpAgentConfig) => AcpClient,
-	log: ((message: string) => void) | undefined,
-) {
+export function createModelCatalog({
+	agents,
+	getClient,
+	log,
+}: {
+	agents: ReadonlyMap<string, AcpAgentConfig>;
+	getClient: (agent: AcpAgentConfig) => AcpClient;
+	log: ((message: string) => void) | undefined;
+}) {
 	/** Each agent's models from discovery (or the persisted catalog); default model only until then. */
 	const discovered = new Map<string, Model<Api>[]>();
 	/** The context window each model's agent last reported in `usage_update.size`, by Pi model id. */
@@ -83,7 +86,7 @@ export function createModelCatalog(
 	// provider registration, so a reported size takes effect when the catalogue is next published, not mid-session.
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
 	const buildModels = () =>
-		options.config.agents.flatMap((agent) =>
+		[...agents.values()].flatMap((agent) =>
 			(discovered.get(agent.id) ?? agentModels(agent)).map((model) => {
 				const reported = reportedWindows.get(model.id);
 				return reported === undefined || reported === model.contextWindow ? model : { ...model, contextWindow: reported };
@@ -152,7 +155,7 @@ export function createModelCatalog(
 		for (const [owner, list] of restored) discovered.set(owner, list);
 		if (context.allowNetwork) {
 			await Promise.all(
-				options.config.agents.map((agent) =>
+				[...agents.values()].map((agent) =>
 					discoverAgent(agent, context.signal).catch((error: unknown) =>
 						log?.(`${agent.id}: model discovery failed: ${errorMessage(error)}`),
 					),

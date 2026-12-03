@@ -23,7 +23,7 @@ export function conversation(messages: readonly Message[]): Message[] {
 }
 
 /** `JSON.stringify` for values it cannot handle: BigInt, and shared or cyclic references, each cycle cut at `seen`. */
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
 	try {
 		return JSON.stringify(value) ?? "";
 	} catch {
@@ -98,11 +98,6 @@ function renderMessage(message: Message): string | null {
 
 const omissionNote = (count: number): string => `[${count} earlier message(s) omitted]\n\n`;
 
-/** Plain-text transcript of `messages`, newest last, capped from the oldest end. */
-export function renderTranscript(messages: readonly Message[]): string {
-	return transcriptOf(messages).text;
-}
-
 const truncationNote = (leftOut: number): string => `[newest message truncated: ${leftOut} characters left out]`;
 
 /**
@@ -125,7 +120,7 @@ function truncateNewest(text: string, room: number): string {
 	return `${label}${note}\n${body.slice(0, kept)}`;
 }
 
-/** `renderTranscript`, with the messages the text shows: not those with nothing to show or cut by the cap. */
+/** Plain-text transcript of `messages`, newest last, with the messages shown (omitting empty or dropped ones). */
 export function transcriptOf(messages: readonly Message[]): { text: string; shown: Message[] } {
 	const parts = messages.flatMap((message) => {
 		const text = renderMessage(message);

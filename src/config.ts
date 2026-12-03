@@ -14,7 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { isRecord } from "./acp.ts";
+import { isRecord, isUnsafeKey, oneOf } from "./acp.ts";
 
 /**
  * Which tools the agent works with:
@@ -138,10 +138,6 @@ function parseStringRecord(value: unknown): Record<string, string> | undefined {
 	return strings.length === entries.length ? Object.fromEntries(strings) : undefined;
 }
 
-function oneOf<T extends string>(allowed: readonly T[], value: unknown): T | undefined {
-	return allowed.includes(value as T) ? (value as T) : undefined;
-}
-
 function parseAgent(value: unknown): AcpAgentSettings | undefined {
 	if (!isRecord(value) || typeof value.command !== "string" || !value.command) return undefined;
 	const agent: AcpAgentSettings = { command: value.command };
@@ -203,16 +199,14 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 	}
 }
 
-const UNSAFE_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
 /** Merges plain objects key by key; any other value in `override` replaces the base one. */
 export function deepMerge(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
 	const merged: Record<string, unknown> = {};
 	for (const [key, value] of Object.entries(base)) {
-		if (!UNSAFE_MERGE_KEYS.has(key)) merged[key] = value;
+		if (!isUnsafeKey(key)) merged[key] = value;
 	}
 	for (const [key, value] of Object.entries(override)) {
-		if (UNSAFE_MERGE_KEYS.has(key)) continue;
+		if (isUnsafeKey(key)) continue;
 		const current = Object.hasOwn(merged, key) ? merged[key] : undefined;
 		merged[key] = isRecord(current) && isRecord(value) ? deepMerge(current, value) : value;
 	}

@@ -1,77 +1,23 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { fileURLToPath } from "node:url";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import type {
-	AssistantMessage,
-	AssistantMessageEvent,
-	AssistantMessageEventStream,
-	Message,
-	Model,
-	Api,
-} from "@earendil-works/pi-ai";
-import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
+import type { Api, AssistantMessageEvent, Message, Model } from "@earendil-works/pi-ai";
+import type { AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
 import { toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel, messageText } from "./helpers.ts";
 
-const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
-
-function fakeAgent(overrides: Partial<AcpAgentConfig> = {}): AcpAgentConfig {
-	return {
-		id: "fake",
-		name: "Fake agent",
-		command: process.execPath,
-		args: [fakePath],
-		env: {},
-		authMethod: undefined,
-		piTools: "off",
-		mcpTransport: "stdio",
-		systemPrompt: "prompt",
-		sessionMeta: undefined,
-		ownToolsOffMeta: undefined,
-		...overrides,
-	};
-}
-
-const handles: AcpProviderHandle[] = [];
-test.afterEach(() => {
-	for (const handle of handles.splice(0)) handle.dispose();
-});
-
-function makeProvider(
-	agents: AcpAgentConfig[] = [fakeAgent()],
-	extra: Omit<AcpProviderOptions, "config"> = {},
-): AcpProviderHandle {
-	const handle = createAcpProvider({ config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: false }, ...extra });
-	handles.push(handle);
-	return handle;
-}
-
-function firstModel(handle: AcpProviderHandle): Model<Api> {
-	const model = handle.provider.getModels()[0];
-	assert.ok(model);
-	return model;
-}
+const makeProvider = createProviderFactory(false);
 
 function userContext(text: string) {
 	const messages: Message[] = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
 	return normalizeContext({ messages });
 }
 
-async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
-	const events: AssistantMessageEvent[] = [];
-	for await (const event of stream) events.push(event);
-	return events;
-}
-
 async function lastEvent(handle: AcpProviderHandle, text: string, model = firstModel(handle)) {
 	return (await collect(handle.provider.streamSimple(model, userContext(text), {}))).at(-1);
-}
-
-function messageText(message: AssistantMessage): string {
-	return message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 }
 
 test("each configured agent is a model of the acp provider", () => {

@@ -2,7 +2,19 @@ import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-
 import { isRecord } from "./acp.ts";
 import type { SystemPromptMode } from "./config.ts";
 import { ACP_PROVIDER_ID } from "./models.ts";
-import { messageKey, tagged, transcriptOf, userBlocks, type AcpContentBlock } from "./transcript.ts";
+import { messageKey, stableJson, tagged, transcriptOf, userBlocks, type AcpContentBlock } from "./transcript.ts";
+
+export type KeyOf = (message: Message) => string;
+
+/** Per-turn memoizer so history messages are hashed once instead of repeatedly across sync checks. */
+export function createKeyCache(): KeyOf {
+	const cache = new Map<Message, string>();
+	return (message) => {
+		let key = cache.get(message);
+		if (key === undefined) cache.set(message, (key = messageKey(message)));
+		return key;
+	};
+}
 
 export const MAX_STEER_REJECTIONS = 2;
 
@@ -76,29 +88,29 @@ export function requestUsers(messages: readonly Message[]): UserMessage[] {
 	return messages.slice(requestStart(messages)).filter((candidate): candidate is UserMessage => candidate.role === "user");
 }
 
-export function isOwnReply(state: SyncState, message: Message): boolean {
+function isOwnReply(state: SyncState, message: Message): boolean {
 	return message.role === "assistant" && message.provider === ACP_PROVIDER_ID && state.ownStamps.has(message.timestamp);
 }
 
-function isOwn(state: SyncState, message: Message): boolean {
-	if (isOwnReply(state, message) || state.seeded.has(messageKey(message))) return true;
+function isOwn(state: SyncState, message: Message, key: string): boolean {
+	if (isOwnReply(state, message) || state.seeded.has(key)) return true;
 	if (message.role === "toolResult") return state.ours.has(message.toolCallId);
-	return message.role === "user" && state.delivered.has(messageKey(message));
+	return message.role === "user" && state.delivered.has(key);
 }
 
-export function diverged(state: SyncState, messages: readonly Message[]): boolean {
-	if (state.first !== undefined && messages[0] && messageKey(messages[0]) !== state.first) return true;
+export function diverged(state: SyncState, messages: readonly Message[], keyOf: KeyOf = messageKey): boolean {
+	if (state.first !== undefined && messages[0] && keyOf(messages[0]) !== state.first) return true;
 	const hasReply = (timestamp: number): boolean =>
 		messages.some((candidate) => candidate.role === "assistant" && candidate.timestamp === timestamp);
 	if (state.anchor !== undefined && !hasReply(state.anchor)) return true;
 	if (state.lastStreamed !== undefined && !hasReply(state.lastStreamed)) return true;
-	const keys = new Set(messages.map(messageKey));
+	const keys = new Set(messages.map(keyOf));
 	return [...state.kept].some((key) => !keys.has(key));
 }
 
-export function keepConfirmed(state: SyncState, messages: readonly Message[]): void {
+export function keepConfirmed(state: SyncState, messages: readonly Message[], keyOf: KeyOf = messageKey): void {
 	for (const message of messages) {
-		const key = messageKey(message);
+		const key = keyOf(message);
 		if (state.delivered.has(key) || state.shown.has(key)) state.kept.add(key);
 	}
 }
@@ -114,7 +126,7 @@ export interface PendingSteer {
 	rejections: number;
 }
 
-export const isDropped = (steer: PendingSteer): boolean => steer.rejections >= MAX_STEER_REJECTIONS;
+const isDropped = (steer: PendingSteer): boolean => steer.rejections >= MAX_STEER_REJECTIONS;
 
 /** WHY: kept apart from any `SyncState`, so they outlive a replaced or re-seeded session and reach its next prompt. */
 export class PendingSteers {
@@ -150,8 +162,8 @@ export class PendingSteers {
 	}
 
 	/** WARN: dropped steers stay listed, unsent, so that they stay out of history seeds as well. */
-	recover(owner: string, messages: readonly Message[], state: SyncState): PendingSteer[] {
-		const branch = new Set(messages.map(messageKey));
+	recover(owner: string, messages: readonly Message[], state: SyncState, keyOf: KeyOf = messageKey): PendingSteer[] {
+		const branch = new Set(messages.map(keyOf));
 		const kept = (this.#byOwner.get(owner) ?? []).filter((steer) => branch.has(steer.key) && !state.delivered.has(steer.key));
 		this.#byOwner.set(owner, kept);
 		return kept;
@@ -190,7 +202,7 @@ export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptP
 	for (const block of prompt) {
 		if (ours.has(block)) kept.add(block);
 		else {
-			const text = JSON.stringify(block);
+			const text = stableJson(block);
 			rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
 		}
 	}
@@ -199,7 +211,7 @@ export function partsIn(parts: readonly PromptPart[], payload: unknown): PromptP
 	return parts.filter((part) =>
 		part.blocks.every((block, index) => {
 			const text = part.sent[index]!;
-			if (kept.has(block)) return JSON.stringify(block) === text;
+			if (kept.has(block)) return stableJson(block) === text;
 			return owners.get(text) === 1 && rebuilt.get(text) === 1;
 		}),
 	);
@@ -217,6 +229,7 @@ export interface PromptInput {
 	replyTimestamp: number;
 	steers: PendingSteers;
 	owner: string;
+	keyOf?: KeyOf;
 }
 
 export interface PromptBuild {
@@ -231,6 +244,7 @@ export interface PromptBuild {
 
 export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	const { systemPromptMode, systemPrompt, state, messages, held, images, replyTimestamp, steers, owner } = input;
+	const keyOf = input.keyOf ?? createKeyCache();
 	const tail = messages.slice(tailStart(messages));
 	const users = requestUsers(messages);
 	const parts: PromptPart[] = [];
@@ -240,16 +254,18 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 			: "Instructions from Pi, the host application you run in. Follow them together with your own:";
 		parts.push(promptPart([tagged("system-instructions", systemPrompt, intro)], () => (state.systemPrompt = systemPrompt)));
 	}
-	const isHeld = (candidate: Message): boolean => held.some((steer) => steer.key === messageKey(candidate));
+	const heldKeys = new Set(held.map((steer) => steer.key));
 	const late = held.filter((steer) => !isDropped(steer));
 	const requestUserSet = new Set<Message>(users);
 	const history = messages.slice(0, messages.length - tail.length);
 	const anchorIndex = state.anchor === undefined ? -1 : history.findLastIndex((candidate) => candidate.role === "assistant" && candidate.timestamp === state.anchor);
 	// WHY: pending steers and the users of an unanswered request are requests the agent never got, so
 	// they go as user blocks, never as history.
-	const unseen = history
-		.slice(anchorIndex + 1)
-		.filter((candidate) => !isOwn(state, candidate) && !isHeld(candidate) && !requestUserSet.has(candidate));
+	const unseen = history.slice(anchorIndex + 1).filter((candidate) => {
+		if (requestUserSet.has(candidate)) return false;
+		const key = keyOf(candidate);
+		return !heldKeys.has(key) && !isOwn(state, candidate, key);
+	});
 	let heldHistory = history.length;
 	const { text: transcript, shown } = transcriptOf(unseen);
 	if (transcript) {
@@ -258,8 +274,8 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 			promptPart(
 				[tagged("conversation-history", transcript, intro)],
 				() => {
-					for (const seen of unseen) state.seeded.add(messageKey(seen));
-					for (const seen of shown) state.shown.add(messageKey(seen));
+					for (const seen of unseen) state.seeded.add(keyOf(seen));
+					for (const seen of shown) state.shown.add(keyOf(seen));
 				},
 				// WHY: the anchor must stay before history the session never got, or later prompts skip it.
 				{ omit: () => (heldHistory = history.indexOf(unseen[0]!)) },
@@ -271,22 +287,23 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		const record = (): void => steers.deliver(owner, state, [steer.key]);
 		parts.push(promptPart(userBlocks(steer.message, images), record, { steer: steer.key }));
 	}
-	const sendable = users.filter((user) => !isHeld(user));
-	const fresh = sendable.filter((user) => !state.delivered.has(messageKey(user)));
+	const sendable = users.filter((user) => !heldKeys.has(keyOf(user)));
+	const fresh = sendable.filter((user) => !state.delivered.has(keyOf(user)));
 	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough.
 	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : sendable.slice(-1);
 	if (sentUsers.length === 0 && late.length === 0) return null;
 	for (const user of sentUsers) {
 		// WHY: once the agent answers, a user the hook left out falls behind the reply and would reach the
 		// next prompt only as history; held, it goes as a late user block instead.
+		const key = keyOf(user);
 		const omit = (): void => steers.hold(owner, [user]);
-		parts.push(promptPart(userBlocks(user, images), () => state.delivered.add(messageKey(user)), { omit }));
+		parts.push(promptPart(userBlocks(user, images), () => state.delivered.add(key), { omit }));
 	}
 	const commit = (sent: readonly PromptPart[]): void => {
 		for (const part of parts) (sent.includes(part) ? part.record : part.omit)();
 		const newestOwn = history.slice(0, heldHistory).findLast((candidate) => isOwnReply(state, candidate));
 		if (newestOwn) state.anchor = newestOwn.timestamp;
-		state.first = messages[0] ? messageKey(messages[0]) : undefined;
+		state.first = messages[0] ? keyOf(messages[0]) : undefined;
 		state.ownStamps.add(replyTimestamp);
 	};
 	return { parts, blocks: parts.flatMap((part) => part.blocks), commit };

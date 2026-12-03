@@ -22,10 +22,62 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+export const isUnsafeKey = (key: string): boolean => UNSAFE_KEYS.has(key);
+
+export function sameJson(left: unknown, right: unknown): boolean {
+	try {
+		return JSON.stringify(left) === JSON.stringify(right);
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Splits a readable stream into UTF-8 lines synchronously per chunk, stripping trailing `\r`.
+ * Calls `onOverflow` without decoding or parsing once a line exceeds `limit()` bytes.
+ */
+export function readLines(
+	stream: NodeJS.ReadableStream,
+	limit: () => number,
+	onLine: (line: string) => void,
+	onOverflow: (cap: number) => void,
+	options: { active?: () => boolean; flushOnEnd?: boolean } = {},
+): void {
+	const active = options.active ?? (() => true);
+	let pending: Buffer[] = [];
+	let pendingBytes = 0;
+	const take = (): string => {
+		const raw = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
+		pending = [];
+		pendingBytes = 0;
+		return (raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw).toString("utf8");
+	};
+	stream.on("data", (chunk: Buffer) => {
+		let start = 0;
+		while (active()) {
+			const newline = chunk.indexOf(0x0a, start);
+			const end = newline === -1 ? chunk.length : newline;
+			pendingBytes += end - start;
+			const cap = limit();
+			if (pendingBytes > cap) {
+				pending = [];
+				pendingBytes = 0;
+				return onOverflow(cap);
+			}
+			pending.push(chunk.subarray(start, end));
+			if (newline === -1) return;
+			start = newline + 1;
+			onLine(take());
+		}
+	});
+	if (options.flushOnEnd) stream.on("end", () => active() && pendingBytes > 0 && onLine(take()));
+}
+
 const optionalString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
 
 /** `value` if it is one of `allowed`, else undefined. */
-function oneOf<T extends string>(allowed: readonly T[], value: unknown): T | undefined {
+export function oneOf<T extends string>(allowed: readonly T[], value: unknown): T | undefined {
 	return allowed.includes(value as T) ? (value as T) : undefined;
 }
 
@@ -95,10 +147,9 @@ export type AcpSessionUpdate =
 			/** Every structured identity the update carries, for authorization (see `structuredToolIdentities`). */
 			toolIdentities: unknown[];
 			status: ToolCallStatus | undefined;
-			summary: string;
 			/** ACP `ToolKind` (read, edit, execute, ...), when the agent sends one. */
 			kind: string | undefined;
-			/** Text output, file diffs and terminal ids of `content`; `undefined` when the update omits `content`. */
+			/** Text output and file diffs of `content`; `undefined` when the update omits `content`. */
 			content: AcpToolContent | undefined;
 			locations: AcpToolLocation[] | undefined;
 			rawInput: unknown;
@@ -121,10 +172,9 @@ export interface AcpToolDiff {
 export interface AcpToolContent {
 	text: string[];
 	diffs: AcpToolDiff[];
-	terminals: string[];
 }
 
-export const emptyToolContent = (): AcpToolContent => ({ text: [], diffs: [], terminals: [] });
+export const emptyToolContent = (): AcpToolContent => ({ text: [], diffs: [] });
 
 export interface AcpToolLocation {
 	path: string;
@@ -164,18 +214,6 @@ function contentBlockText(block: unknown): string {
 	return isRecord(block) && block.type === "text" ? (optionalString(block.text) ?? "") : "";
 }
 
-/** One-line summary of `ToolCallContent[]`: text output or the edited file paths. */
-function toolContentSummary(content: unknown): string {
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const item of content) {
-		if (!isRecord(item)) continue;
-		if (item.type === "content") parts.push(contentBlockText(item.content));
-		else if (item.type === "diff" && typeof item.path === "string") parts.push(`edited ${item.path}`);
-	}
-	return parts.filter(Boolean).join("; ");
-}
-
 function parseToolContent(content: unknown): AcpToolContent | undefined {
 	if (!Array.isArray(content)) return undefined;
 	const parsed = emptyToolContent();
@@ -186,8 +224,6 @@ function parseToolContent(content: unknown): AcpToolContent | undefined {
 			if (text) parsed.text.push(text);
 		} else if (item.type === "diff" && typeof item.path === "string" && typeof item.newText === "string") {
 			parsed.diffs.push({ path: item.path, oldText: typeof item.oldText === "string" ? item.oldText : null, newText: item.newText });
-		} else if (item.type === "terminal" && typeof item.terminalId === "string") {
-			parsed.terminals.push(item.terminalId);
 		}
 	}
 	return parsed;
@@ -210,10 +246,6 @@ function parseLocations(locations: unknown): AcpToolLocation[] | undefined {
 	);
 }
 
-function claudeToolName(meta: unknown): string | undefined {
-	return isRecord(meta) && isRecord(meta.claudeCode) ? optionalString(meta.claudeCode.toolName) : undefined;
-}
-
 /**
  * Every structured tool identity a tool call record carries, whatever its type: ACP `name` and Claude's
  * `_meta.claudeCode.toolName`, in that order, each when present.
@@ -231,22 +263,23 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 		case "agent_thought_chunk":
 			return { type: update.sessionUpdate, text: contentBlockText(update.content) };
 		case "tool_call":
-		case "tool_call_update":
+		case "tool_call_update": {
 			if (typeof update.toolCallId !== "string") return null;
+			const toolIdentities = structuredToolIdentities(update);
 			return {
 				type: update.sessionUpdate,
 				toolCallId: update.toolCallId,
 				title: optionalString(update.title),
-				toolName: optionalString(update.name) ?? claudeToolName(update._meta),
-				toolIdentities: structuredToolIdentities(update),
+				toolName: toolIdentities.find((identity): identity is string => typeof identity === "string"),
+				toolIdentities,
 				status: oneOf(TOOL_CALL_STATUSES, update.status),
-				summary: toolContentSummary(update.content),
 				kind: optionalString(update.kind),
 				content: parseToolContent(update.content),
 				locations: parseLocations(update.locations),
 				rawInput: update.rawInput,
 				rawOutput: update.rawOutput,
 			};
+		}
 		case "usage_update":
 			if (typeof update.used !== "number" || !Number.isFinite(update.used) || update.used < 0) return null;
 			return {

@@ -26,7 +26,7 @@ import { createServer as createNetServer, type Server as NetServer, type Socket 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isRecord } from "./acp.ts";
+import { errorMessage, isRecord, isUnsafeKey, readLines } from "./acp.ts";
 import { PI_MCP_SERVER, type McpTransport } from "./config.ts";
 
 const MCP_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -37,7 +37,6 @@ const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_HELLO_BYTES = 4096;
 /** Caps concurrent loopback HTTP connections so a misbehaving peer cannot exhaust sockets or file descriptors. */
 const MAX_CONNECTIONS = 256;
-const UNSAFE_SCHEMA_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface McpTool {
 	name: string;
@@ -96,7 +95,7 @@ export function flattenRootCombinators(schema: Record<string, unknown>): { schem
 	const properties: Record<string, unknown> = {};
 	if (isRecord(schema.properties)) {
 		for (const [name, value] of Object.entries(schema.properties)) {
-			if (!UNSAFE_SCHEMA_KEYS.has(name)) properties[name] = value;
+			if (!isUnsafeKey(name)) properties[name] = value;
 		}
 	}
 	const required = new Set(Array.isArray(schema.required) ? schema.required.filter((key) => typeof key === "string") : []);
@@ -106,7 +105,7 @@ export function flattenRootCombinators(schema: Record<string, unknown>): { schem
 			if (!isRecord(branch)) continue;
 			const branchProps = isRecord(branch.properties) ? branch.properties : {};
 			for (const [name, value] of Object.entries(branchProps)) {
-				if (!UNSAFE_SCHEMA_KEYS.has(name) && !Object.hasOwn(properties, name)) properties[name] = value;
+				if (!isUnsafeKey(name) && !Object.hasOwn(properties, name)) properties[name] = value;
 			}
 			const branchRequired = Array.isArray(branch.required) ? branch.required.filter((name) => typeof name === "string") : [];
 			if (key === "allOf") for (const name of branchRequired) required.add(name);
@@ -180,32 +179,6 @@ function readBody(request: IncomingMessage, limit: number): Promise<Buffer | nul
 	});
 }
 
-/**
- * Calls `onLine` for each newline-terminated line of `socket`, in order and synchronously, so a line can change
- * the limit of the next. Destroys the socket once a line, complete or not, exceeds `limit()` bytes; an oversized
- * line is never decoded or parsed.
- */
-function readLines(socket: Socket, limit: () => number, onLine: (line: string) => void): void {
-	let pending: Buffer[] = [];
-	let pendingBytes = 0;
-	socket.on("data", (chunk: Buffer) => {
-		let start = 0;
-		while (!socket.destroyed) {
-			const newline = chunk.indexOf(0x0a, start);
-			const end = newline === -1 ? chunk.length : newline;
-			pendingBytes += end - start;
-			if (pendingBytes > limit()) return void socket.destroy();
-			pending.push(chunk.subarray(start, end));
-			if (newline === -1) return;
-			const line = Buffer.concat(pending).toString("utf8");
-			pending = [];
-			pendingBytes = 0;
-			start = newline + 1;
-			onLine(line);
-		}
-	});
-}
-
 /** The decoded path segment, or null when it is not valid percent-encoding. */
 function decodePathSegment(segment: string): string | null {
 	try {
@@ -267,14 +240,7 @@ export class PiMcpServer {
 	start(): Promise<void> {
 		if (this.started) return this.started;
 		const generation = this.generation;
-		const begin = (transport: () => Promise<void>): Promise<void> => {
-			try {
-				return transport();
-			} catch (error) {
-				return Promise.reject(error);
-			}
-		};
-		const started = Promise.allSettled([begin(() => this.startHttp()), begin(() => this.startSocket())]).then((results) => {
+		const started = Promise.allSettled([this.startHttp(), this.startSocket()]).then((results) => {
 			if (generation !== this.generation) throw new Error("Pi's MCP server was disposed while starting");
 			const failed = results.find((result) => result.status === "rejected");
 			if (!failed) return;
@@ -380,7 +346,7 @@ export class PiMcpServer {
 			return await this.dispatch(message, agentId, nonce, inflight, owned);
 		} catch (error) {
 			const id = isRecord(message) && (typeof message.id === "string" || typeof message.id === "number") ? message.id : null;
-			this.options.log?.(`mcp request failed: ${error instanceof Error ? error.message : String(error)}`);
+			this.options.log?.(`mcp request failed: ${errorMessage(error)}`);
 			return id === null ? null : rpcError(id, -32603, "Internal error");
 		}
 	}
@@ -428,7 +394,7 @@ export class PiMcpServer {
 				try {
 					return rpcResult(id, await this.options.call({ agentId, nonce, name, arguments: args, signal: controller.signal }));
 				} catch (error) {
-					const text = error instanceof Error ? error.message : String(error);
+					const text = errorMessage(error);
 					return rpcResult(id, { content: [{ type: "text", text }], isError: true });
 				} finally {
 					inflight.delete(id);
@@ -443,7 +409,7 @@ export class PiMcpServer {
 	private startHttp(): Promise<void> {
 		const server = createHttpServer((request, response) => {
 			this.serveHttp(request, response).catch((error: unknown) => {
-				this.options.log?.(`mcp http request failed: ${error instanceof Error ? error.message : String(error)}`);
+				this.options.log?.(`mcp http request failed: ${errorMessage(error)}`);
 				if (!response.headersSent) response.writeHead(500).end();
 				else response.destroy();
 			});
@@ -541,16 +507,16 @@ export class PiMcpServer {
 	}
 
 	private startSocket(): Promise<void> {
-		if (IS_WINDOWS) {
-			this.socketPath = `\\\\.\\pipe\\pi-acp-mcp-${process.pid}-${randomBytes(6).toString("hex")}`;
-		} else {
-			// mkdtemp creates the directory with mode 0700, so only this user can connect.
-			this.socketDir = mkdtempSync(join(tmpdir(), "pi-acp-mcp-"));
-			this.socketPath = join(this.socketDir, "mcp.sock");
-		}
-		const server = createNetServer((socket) => this.serveSocket(socket));
-		this.socketServer = server;
 		return new Promise((resolve, reject) => {
+			if (IS_WINDOWS) {
+				this.socketPath = `\\\\.\\pipe\\pi-acp-mcp-${process.pid}-${randomBytes(6).toString("hex")}`;
+			} else {
+				// mkdtemp creates the directory with mode 0700, so only this user can connect.
+				this.socketDir = mkdtempSync(join(tmpdir(), "pi-acp-mcp-"));
+				this.socketPath = join(this.socketDir, "mcp.sock");
+			}
+			const server = createNetServer((socket) => this.serveSocket(socket));
+			this.socketServer = server;
 			server.once("error", reject);
 			server.once("close", () => reject(new Error("Pi's MCP server was closed while starting")));
 			server.listen(this.socketPath, () => resolve());
@@ -566,35 +532,41 @@ export class PiMcpServer {
 			for (const controller of inflight.values()) controller.abort();
 		});
 		// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
-		readLines(socket, () => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes), (line) => {
-			let message: unknown;
-			try {
-				message = JSON.parse(line);
-			} catch {
-				return;
-			}
-			if (owner === null) {
-				// The relay's first line authenticates and names the agent and its session.
-				const hello = isRecord(message) ? message : {};
-				const { agent, session } = hello;
-				if (
-					typeof hello.token !== "string" ||
-					typeof agent !== "string" ||
-					typeof session !== "string" ||
-					!secretsEqual(hello.token, this.tokenFor(agent, session)) ||
-					this.nonces.get(session) !== agent
-				) {
-					socket.destroy();
+		readLines(
+			socket,
+			() => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes),
+			(line) => {
+				let message: unknown;
+				try {
+					message = JSON.parse(line);
+				} catch {
 					return;
 				}
-				owner = { agentId: agent, nonce: session };
-				this.sockets.set(socket, { ...owner, inflight });
-				return;
-			}
-			if (!this.sockets.has(socket)) return;
-			void this.handle(message, owner.agentId, owner.nonce, inflight).then((reply) => {
-				if (reply && socket.writable) socket.write(`${JSON.stringify(reply)}\n`);
-			});
-		});
+				if (owner === null) {
+					// The relay's first line authenticates and names the agent and its session.
+					const hello = isRecord(message) ? message : {};
+					const { agent, session } = hello;
+					if (
+						typeof hello.token !== "string" ||
+						typeof agent !== "string" ||
+						typeof session !== "string" ||
+						!secretsEqual(hello.token, this.tokenFor(agent, session)) ||
+						this.nonces.get(session) !== agent
+					) {
+						socket.destroy();
+						return;
+					}
+					owner = { agentId: agent, nonce: session };
+					this.sockets.set(socket, { ...owner, inflight });
+					return;
+				}
+				if (!this.sockets.has(socket)) return;
+				void this.handle(message, owner.agentId, owner.nonce, inflight).then((reply) => {
+					if (reply && socket.writable) socket.write(`${JSON.stringify(reply)}\n`);
+				});
+			},
+			() => socket.destroy(),
+			{ active: () => !socket.destroyed },
+		);
 	}
 }

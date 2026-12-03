@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ToolCall, Usage, UserMessage } from "@earendil-works/pi-ai";
 import { AcpRpcError, type AcpClient, type PromptResult, type SessionInstance } from "./acp-client.ts";
-import { emptyToolContent, isFinalStatus, type AcpAgentInfo, type AcpSessionUpdate } from "./acp.ts";
+import { emptyToolContent, isFinalStatus, sameJson, type AcpAgentInfo, type AcpSessionUpdate, type AcpToolContent } from "./acp.ts";
 import { PI_MCP_SERVER, type AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage, type MessageWriter } from "./message-writer.ts";
 import type { McpCallResult } from "./mcp-server.ts";
@@ -29,12 +29,9 @@ function summarize(text: string, max = 200): string {
 	return line.length > max ? `${line.slice(0, max)}…` : line;
 }
 
-export function sameJson(left: unknown, right: unknown): boolean {
-	try {
-		return JSON.stringify(left) === JSON.stringify(right);
-	} catch {
-		return false;
-	}
+function contentSummary(content: AcpToolContent | undefined): string {
+	if (!content) return "";
+	return [...content.text, ...content.diffs.map((diff) => `edited ${diff.path}`)].filter(Boolean).join("; ");
 }
 
 type TurnOutcome = { result: PromptResult } | { error: unknown; auth: AcpAgentInfo | null };
@@ -75,7 +72,7 @@ interface PiCall {
 }
 
 /** One `session/prompt` of a turn and what it delivers once the agent accepts it. */
-export interface TurnPrompt {
+interface TurnPrompt {
 	payload: unknown;
 	/**
 	 * Records what the prompt delivered; runs once, on the first update attributed to the prompt or its
@@ -87,7 +84,7 @@ export interface TurnPrompt {
 	steers: readonly string[];
 }
 
-export interface LiveTurnSetup {
+interface LiveTurnSetup {
 	key: string;
 	agent: AcpAgentConfig;
 	modelId: string;
@@ -100,27 +97,12 @@ export interface LiveTurnSetup {
 	onRawUpdate: ((params: unknown) => void) | undefined;
 }
 
-export interface TurnLifecycleDeps {
-	lives: Map<string, LiveTurn>;
-	claims: Map<string, AbortController>;
+interface TurnHost {
 	pendingSteers: PendingSteers;
 	syncOf: (turn: LiveTurn) => SyncState | undefined;
 	reportedWindows: Map<string, number>;
+	onFinish: (turn: LiveTurn) => void;
 	log: ((message: string) => void) | undefined;
-}
-
-/** Renders tool activity as short inline notices in the reply text. */
-function createToolRenderer(append: (text: string) => void) {
-	const titles = new Map<string, string>();
-	return (update: Extract<AcpSessionUpdate, { type: "tool_call" | "tool_call_update" }>): void => {
-		if (update.title) titles.set(update.toolCallId, update.title);
-		const title = titles.get(update.toolCallId) ?? "tool";
-		if (update.type === "tool_call") append(`\n⚙️ Executing [${title}]...\n`);
-		if (!isFinalStatus(update.status)) return;
-		const mark = update.status === "completed" ? "✓" : "✗";
-		const summary = summarize(update.summary);
-		append(`${mark} ${title}${summary ? `: ${summary}` : ""}\n`);
-	};
 }
 
 /** The Pi tool an agent tool call refers to, from its tool name or title, if it is one of Pi's. */
@@ -143,7 +125,7 @@ function notifyWaiters(entry: ToolEntry, force = false): void {
 }
 
 export class LiveTurn {
-	/** `turnKey(agent id, Pi's StreamOptions.sessionId or "")`: the turn's slot in `lives`, `claims`, `served` and `pendingSteers`. */
+	/** `turnKey(agent id, Pi's StreamOptions.sessionId or "")`: the turn's slot in the turn store, `served` and `pendingSteers`. */
 	readonly key: string;
 	readonly agent: AcpAgentConfig;
 	readonly modelId: string;
@@ -156,7 +138,7 @@ export class LiveTurn {
 
 	readonly #native: boolean;
 	readonly #onRawUpdate: ((params: unknown) => void) | undefined;
-	readonly #deps: TurnLifecycleDeps;
+	readonly #host: TurnHost;
 	/**
 	 * Removes the listener that aborts the turn with the signal of the Pi message last attached.
 	 * WARN: it must outlive that message: while Pi runs a Pi tool call between messages, it is the only
@@ -192,7 +174,7 @@ export class LiveTurn {
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	#notice: string | undefined = undefined;
 
-	constructor(setup: LiveTurnSetup, deps: TurnLifecycleDeps) {
+	constructor(setup: LiveTurnSetup, host: TurnHost) {
 		this.key = setup.key;
 		this.agent = setup.agent;
 		this.modelId = setup.modelId;
@@ -203,7 +185,7 @@ export class LiveTurn {
 		this.steering = setup.steering;
 		this.#native = setup.native;
 		this.#onRawUpdate = setup.onRawUpdate;
-		this.#deps = deps;
+		this.#host = host;
 	}
 
 	/** Whether a `session/prompt` of this turn is currently in flight. */
@@ -224,11 +206,6 @@ export class LiveTurn {
 	/** Whether `toolCallId` is an outstanding Pi tool call waiting for Pi's result. */
 	hasPiCall(toolCallId: string): boolean {
 		return this.#piCalls.has(toolCallId);
-	}
-
-	/** Whether `toolCallId` is a mirrored tool call registered by this turn. */
-	hasMirror(toolCallId: string): boolean {
-		return this.#mirrors.has(toolCallId);
 	}
 
 	/**
@@ -307,9 +284,8 @@ export class LiveTurn {
 		}
 		const id = `pi_${randomUUID()}`;
 		this.#issued.add(id);
-		this.#deps.syncOf(this)?.ours.add(id);
+		this.#host.syncOf(this)?.ours.add(id);
 		return new Promise<McpCallResult>((resolve) => {
-			let settled = false;
 			const onAbort = (): void => {
 				this.settlePiCall(id, cancelled);
 			};
@@ -317,8 +293,6 @@ export class LiveTurn {
 			this.#piCalls.set(id, {
 				name,
 				settle: (result) => {
-					if (settled) return;
-					settled = true;
 					signal.removeEventListener("abort", onAbort);
 					resolve(result);
 				},
@@ -345,13 +319,12 @@ export class LiveTurn {
 	/** Streams the turn into one Pi message until the next tool call or the end of the turn. */
 	attach(writer: MessageWriter, signal: AbortSignal | undefined): void {
 		this.#bindAbort(this.#outcome ? undefined : signal);
-		const renderTool = createToolRenderer((text) => writer.append("text", text));
 		let ended = false;
 		const endAt = (toolCall: ToolCall): void => {
 			ended = true;
 			this.#attached = null;
 			writer.toolUse(toolCall);
-			noteStreamed(this.#deps.syncOf(this), writer.message);
+			noteStreamed(this.#host.syncOf(this), writer.message);
 		};
 		const consume = (event: TurnEvent): void => {
 			if (ended) return;
@@ -364,14 +337,19 @@ export class LiveTurn {
 				const entry = this.#tools.get(event.toolCallId);
 				if (!entry || entry.piOwned) return;
 				if (!this.#native) {
-					renderTool(event);
+					const title = entry.title ?? "tool";
+					if (event.type === "tool_call") writer.append("text", `\n⚙️ Executing [${title}]...\n`);
+					if (isFinalStatus(event.status)) {
+						const summary = summarize(contentSummary(event.content));
+						writer.append("text", `${event.status === "completed" ? "✓" : "✗"} ${title}${summary ? `: ${summary}` : ""}\n`);
+					}
 					return;
 				}
 				if (entry.mirrored) return;
 				entry.mirrored = true;
 				const id = `acp_${randomUUID()}`;
 				this.#mirrors.set(id, entry);
-				this.#deps.syncOf(this)?.ours.add(id);
+				this.#host.syncOf(this)?.ours.add(id);
 				const args: AcpToolArgs = entry.args
 					? {
 							...entry.args,
@@ -390,8 +368,7 @@ export class LiveTurn {
 			if (ended) return;
 			ended = true;
 			this.#attached = null;
-			if (this.#deps.lives.get(this.key) === this) this.#deps.lives.delete(this.key);
-			if (this.#deps.claims.get(this.key) === this.controller) this.#deps.claims.delete(this.key);
+			this.#host.onFinish(this);
 			if ("error" in outcome) {
 				failTurn(writer, outcome.error, {
 					aborted: this.controller.signal.aborted,
@@ -401,7 +378,7 @@ export class LiveTurn {
 				});
 			} else if (outcome.result.kind === "aborted") writer.fail("aborted", "Request was aborted");
 			else finishTurn(writer, this.agent, outcome.result.stopReason, this.#usage);
-			noteStreamed(this.#deps.syncOf(this), writer.message);
+			noteStreamed(this.#host.syncOf(this), writer.message);
 		};
 		while (this.#buffer.length > 0 && !ended) consume(this.#buffer.shift()!);
 		if (ended) return;
@@ -412,12 +389,10 @@ export class LiveTurn {
 		this.#attached = { consume, finish };
 	}
 
-	/** Waits for a mirrored tool call owned by this turn to reach a final state. */
-	awaitMirror(toolCallId: string, signal: AbortSignal | undefined, onPartial: (state: AcpToolState) => void): Promise<AcpToolState> {
+	/** Waits for a mirrored tool call owned by this turn, or returns `undefined` if `toolCallId` is not owned here. */
+	awaitMirror(toolCallId: string, signal: AbortSignal | undefined, onPartial: (state: AcpToolState) => void): Promise<AcpToolState> | undefined {
 		const entry = this.#mirrors.get(toolCallId);
-		if (!entry) {
-			return Promise.resolve({ status: "failed", content: { ...emptyToolContent(), text: ["This ACP turn is no longer running."] }, rawOutput: undefined });
-		}
+		if (!entry) return undefined;
 		if (this.#outcome || isFinalStatus(entry.state.status)) return Promise.resolve(entry.state);
 		// A Pi tool call already waits behind this row; end the row so Pi gets to it.
 		if (this.#buffer.some((event) => event.type === "pi_tool_call")) return Promise.resolve(entry.state);
@@ -442,18 +417,18 @@ export class LiveTurn {
 
 	/** Counts the agent's rejection of `prompt` against its steers; tells the user about the ones dropped. */
 	#rejectPrompt(prompt: TurnPrompt): void {
-		const dropped = this.#deps.pendingSteers.reject(this.key, prompt.steers);
+		const dropped = this.#host.pendingSteers.reject(this.key, prompt.steers);
 		if (dropped.length === 0) return;
 		const quoted = dropped.map((steer) => `"${summarize(plainText(steer.message), 80)}"`).join(", ");
 		this.#notice = `Pi dropped ${dropped.length} steering message(s) that ${this.agent.name} rejected ${MAX_STEER_REJECTIONS} times: ${quoted}. Send again what still matters.`;
-		this.#deps.log?.(`${this.agent.id}: ${this.#notice}`);
+		this.#host.log?.(`${this.agent.id}: ${this.#notice}`);
 	}
 
 	/** Records an update, then hands it to the attached message or buffers it for the next one. */
 	#dispatch(event: TurnEvent): void {
 		if (event.type === "usage_update") {
 			this.#contextUsed = event.used;
-			if (event.size !== undefined) this.#deps.reportedWindows.set(this.modelId, event.size);
+			if (event.size !== undefined) this.#host.reportedWindows.set(this.modelId, event.size);
 			return;
 		}
 		if (event.type === "tool_call" || event.type === "tool_call_update") {
@@ -529,16 +504,55 @@ export class LiveTurn {
 	}
 }
 
-export function createTurnLifecycle(deps: TurnLifecycleDeps) {
-	const createTurn = (setup: LiveTurnSetup): LiveTurn => new LiveTurn(setup, deps);
-
-	const awaitTool: AwaitTool = (toolCallId, signal, onPartial) => {
-		const turn = [...deps.lives.values()].find((candidate) => candidate.hasMirror(toolCallId));
-		if (!turn) {
-			return Promise.resolve({ status: "failed", content: { ...emptyToolContent(), text: ["This ACP turn is no longer running."] }, rawOutput: undefined });
-		}
-		return turn.awaitMirror(toolCallId, signal, onPartial);
+/** Owns the live turns and setup claims for every conversation key. */
+export function createTurnStore(deps: Omit<TurnHost, "onFinish">) {
+	const lives = new Map<string, LiveTurn>();
+	/** Setup/turn abort controller per conversation key; aborting it supersedes setup or the live turn. */
+	const claims = new Map<string, AbortController>();
+	const host: TurnHost = {
+		...deps,
+		onFinish: (turn) => {
+			if (lives.get(turn.key) === turn) lives.delete(turn.key);
+			if (claims.get(turn.key) === turn.controller) claims.delete(turn.key);
+		},
 	};
-
-	return { createTurn, awaitTool };
+	return {
+		get: (key: string) => lives.get(key),
+		find(predicate: (turn: LiveTurn) => boolean): LiveTurn | undefined {
+			for (const turn of lives.values()) if (predicate(turn)) return turn;
+			return undefined;
+		},
+		clear(key: string): void {
+			lives.get(key)?.abandon("The turn ended before Pi ran this tool.");
+			lives.delete(key);
+			claims.get(key)?.abort();
+			claims.delete(key);
+		},
+		claim(key: string): AbortController {
+			const controller = new AbortController();
+			claims.set(key, controller);
+			return controller;
+		},
+		releaseClaim(key: string, controller: AbortController): void {
+			if (claims.get(key) === controller) claims.delete(key);
+		},
+		publish(setup: LiveTurnSetup): LiveTurn {
+			const turn = new LiveTurn(setup, host);
+			lives.set(setup.key, turn);
+			return turn;
+		},
+		abortAll(): void {
+			for (const turn of lives.values()) turn.abandon("The turn ended before Pi ran this tool.");
+			for (const claim of claims.values()) claim.abort();
+			claims.clear();
+			lives.clear();
+		},
+		awaitTool: ((toolCallId, signal, onPartial) => {
+			for (const turn of lives.values()) {
+				const pending = turn.awaitMirror(toolCallId, signal, onPartial);
+				if (pending) return pending;
+			}
+			return Promise.resolve({ status: "failed", content: { ...emptyToolContent(), text: ["This ACP turn is no longer running."] }, rawOutput: undefined });
+		}) satisfies AwaitTool,
+	};
 }

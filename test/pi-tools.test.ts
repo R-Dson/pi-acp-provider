@@ -3,47 +3,17 @@ import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Message, Model, Api, Tool } from "@earendil-works/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, Message, Tool } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { createAcpProvider, piToolRef, type AcpProviderHandle, type AcpProviderOptions } from "../src/provider.ts";
+import { piToolRef, type AcpProviderHandle, type AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
 import { flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel as model, messageText as textOf, sleep } from "./helpers.ts";
 
-const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
-
-function agent(overrides: Partial<AcpAgentConfig> = {}): AcpAgentConfig {
-	return {
-		id: "fake",
-		name: "Fake agent",
-		command: process.execPath,
-		args: [fakePath],
-		env: {},
-		authMethod: undefined,
-		piTools: "both",
-		mcpTransport: "stdio",
-		systemPrompt: "prompt",
-		sessionMeta: undefined,
-		ownToolsOffMeta: undefined,
-		...overrides,
-	};
-}
-
-const handles: AcpProviderHandle[] = [];
-test.afterEach(() => {
-	for (const handle of handles.splice(0)) handle.dispose();
-});
-
-function makeProvider(agents: AcpAgentConfig[], extra: Omit<AcpProviderOptions, "config"> = {}): AcpProviderHandle {
-	const handle = createAcpProvider({
-		config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: true },
-		...extra,
-	});
-	handles.push(handle);
-	return handle;
-}
+const agent = (overrides: Partial<AcpAgentConfig> = {}): AcpAgentConfig => fakeAgent({ piTools: "both", ...overrides });
+const makeProvider = createProviderFactory(true);
 
 const echoTool: Tool = {
 	name: "echo",
@@ -53,20 +23,6 @@ const echoTool: Tool = {
 
 let clock = Date.now();
 const user = (text: string): Message => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
-
-async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
-	const events: AssistantMessageEvent[] = [];
-	for await (const event of stream) events.push(event);
-	return events;
-}
-
-function model(handle: AcpProviderHandle): Model<Api> {
-	const first = handle.provider.getModels()[0];
-	assert.ok(first);
-	return first;
-}
-
-const textOf = (message: AssistantMessage) => message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
 
 /** One provider call with Pi's `tools` (default: echo); returns the final event, which must be `done`. */
 async function step(handle: AcpProviderHandle, messages: Message[], systemPrompt?: string, options: Record<string, unknown> & { tools?: Tool[] } = {}) {
@@ -107,8 +63,6 @@ for (const transport of ["stdio", "http"] as const) {
 		assert.match(textOf(last), /TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
 	});
 }
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Runs `body` with TMPDIR at `dir`, where Pi's MCP server makes its stdio socket directory.

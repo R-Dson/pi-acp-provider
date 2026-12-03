@@ -16,6 +16,7 @@ import {
 	ACP_AUTH_REQUIRED,
 	ACP_PROTOCOL_VERSION,
 	RPC_INTERNAL_ERROR,
+	errorMessage,
 	isRecord,
 	parseAvailableCommands,
 	parseConfigOptionUpdate,
@@ -27,6 +28,7 @@ import {
 	parseSessionUpdate,
 	parseSteerOutcome,
 	parseStopReason,
+	readLines,
 	type AcpAgentInfo,
 	type AcpCommand,
 	type AcpSessionConfig,
@@ -128,6 +130,8 @@ interface SessionState {
 	config: AcpSessionConfig;
 	/** The model the session started with, before any switch. */
 	initialModel: string | undefined;
+	/** `SessionSetup.key` this session was created with; "" for a bare session. */
+	setupKey: string;
 }
 
 /** The current session of one conversation (`EnsureSessionOptions.conversation`). */
@@ -199,7 +203,6 @@ interface Drain {
 }
 
 const abortError = (): Error => new Error("Request was aborted");
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /** Rejects as soon as `signal` aborts; the underlying work keeps running. */
 export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
@@ -351,7 +354,7 @@ export class AcpClient {
 			const owner = slot;
 			owner.key = key;
 			const params = setup?.params(info) ?? {};
-			const created: Promise<string> = this.newSession(conn, authenticate, params).then(
+			const created: Promise<string> = this.newSession(conn, authenticate, params, key).then(
 				(sessionId) => {
 					if (owner.replacement === created) owner.replacement = null;
 					if (owner.session === created) owner.id = sessionId;
@@ -367,7 +370,7 @@ export class AcpClient {
 					if (owner.replacement === created) {
 						owner.replacement = null;
 						if (this.conn === conn && !this.disposed) {
-							this.log(`new session after a drain timeout failed (${errorText(error)}); restarting the agent`);
+							this.log(`new session after a drain timeout failed (${errorMessage(error)}); restarting the agent`);
 							this.close(conn, new Error("restarted after a drain timeout"));
 						}
 					}
@@ -443,7 +446,7 @@ export class AcpClient {
 		try {
 			this.options.onSessionEnd?.(sessionId);
 		} catch (error) {
-			this.log(`onSessionEnd failed: ${errorText(error)}`);
+			this.log(`onSessionEnd failed: ${errorMessage(error)}`);
 		}
 	}
 
@@ -485,6 +488,11 @@ export class AcpClient {
 		if (instance !== undefined && this.instance(sessionId) !== instance) {
 			throw new Error(`${this.options.agent.name} session ${sessionId} ended (the agent restarted or the session was replaced)`);
 		}
+	}
+
+	/** The `SessionSetup.key` a live session was opened with, if any. */
+	sessionSetupKey(sessionId: string): string | undefined {
+		return this.conn?.sessions.get(sessionId)?.setupKey;
 	}
 
 	/** The models and reasoning levels a live session offers. */
@@ -615,12 +623,12 @@ export class AcpClient {
 	}
 
 	/** `session/new`, authenticating once with the configured method if the agent asks. */
-	private async newSession(conn: Connection, authenticate: boolean, extra: Record<string, unknown>): Promise<string> {
+	private async newSession(conn: Connection, authenticate: boolean, extra: Record<string, unknown>, setupKey: string): Promise<string> {
 		const create = async () => {
 			const { sessionId, config } = parseNewSessionResult(
 				await this.request("session/new", { cwd: this.cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
 			);
-			conn.sessions.set(sessionId, { config, initialModel: config.model?.currentValue });
+			conn.sessions.set(sessionId, { config, initialModel: config.model?.currentValue, setupKey });
 			return sessionId;
 		};
 		try {
@@ -689,45 +697,19 @@ export class AcpClient {
 		// Always drained, so a chatty agent never blocks on a full stderr pipe.
 		proc.stderr.on("data", (chunk: Buffer) => this.log(`agent stderr: ${chunk.toString().trimEnd()}`));
 		const maxLineBytes = this.options.maxLineBytes ?? MAX_LINE_BYTES;
-		let pendingChunks: Buffer[] = [];
-		let pendingBytes = 0;
-		const deliverLine = (raw: Buffer): void => {
-			if (this.conn !== conn) return;
-			const trimmed = raw.length > 0 && raw[raw.length - 1] === 0x0d ? raw.subarray(0, -1) : raw;
-			try {
-				this.handleLine(conn, trimmed.toString("utf8"));
-			} catch (error) {
-				this.log(`line handler failed: ${String(error)}`);
-			}
-		};
-		proc.stdout.on("data", (chunk: Buffer) => {
-			let start = 0;
-			while (this.conn === conn) {
-				const newline = chunk.indexOf(0x0a, start);
-				const end = newline === -1 ? chunk.length : newline;
-				pendingBytes += end - start;
-				if (pendingBytes > maxLineBytes) {
-					pendingChunks = [];
-					pendingBytes = 0;
-					this.close(conn, new Error(`${agent.name} sent a line exceeding the ${maxLineBytes}-byte limit`));
-					return;
+		readLines(
+			proc.stdout,
+			() => maxLineBytes,
+			(line) => {
+				try {
+					this.handleLine(conn, line);
+				} catch (error) {
+					this.log(`line handler failed: ${String(error)}`);
 				}
-				pendingChunks.push(chunk.subarray(start, end));
-				if (newline === -1) return;
-				const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
-				pendingChunks = [];
-				pendingBytes = 0;
-				start = newline + 1;
-				deliverLine(line);
-			}
-		});
-		proc.stdout.on("end", () => {
-			if (this.conn !== conn || pendingBytes === 0) return;
-			const line = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks);
-			pendingChunks = [];
-			pendingBytes = 0;
-			deliverLine(line);
-		});
+			},
+			(cap) => this.close(conn, new Error(`${agent.name} sent a line exceeding the ${cap}-byte limit`)),
+			{ active: () => this.conn === conn, flushOnEnd: true },
+		);
 		proc.on("error", (error: NodeJS.ErrnoException) => {
 			this.close(
 				conn,
@@ -886,7 +868,7 @@ export class AcpClient {
 				id,
 				error: {
 					code: error instanceof AcpRpcError ? error.code : RPC_INTERNAL_ERROR,
-					message: error instanceof Error ? error.message : String(error),
+					message: errorMessage(error),
 				},
 			});
 		}

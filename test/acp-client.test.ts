@@ -5,11 +5,9 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { AcpClient, AcpRpcError, type AcpClientOptions, type ServerRequestHandler } from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage, type AcpSessionUpdate } from "../src/acp.ts";
-
-const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
+import { fakePath, sleep } from "./helpers.ts";
 
 const clients: AcpClient[] = [];
 test.afterEach(() => {
@@ -36,8 +34,6 @@ function makeClient(
 	clients.push(client);
 	return client;
 }
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const promptPayload = (sessionId: string, text: string) => ({ sessionId, prompt: [{ type: "text", text }] });
 
@@ -93,7 +89,7 @@ test("spec-shaped session updates stream in order and the turn finishes", async 
 	);
 	const completed = updates.find((update) => update.type === "tool_call_update" && update.status === "completed");
 	assert.ok(completed?.type === "tool_call_update");
-	assert.equal(completed.summary, "3 matches\nsecond line");
+	assert.deepEqual(completed.content?.text, ["3 matches\nsecond line"]);
 	assert.equal(reply, "Hello world #0");
 });
 
