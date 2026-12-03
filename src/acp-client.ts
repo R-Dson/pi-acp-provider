@@ -39,8 +39,6 @@ import {
 } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
 
-export type AcpConnectionState = "uninitialized" | "starting" | "ready" | "disposed";
-
 export interface ServerRequest {
 	method: string;
 	params: unknown;
@@ -151,7 +149,6 @@ interface SessionSlot {
 
 interface Connection {
 	proc: ChildProcessWithoutNullStreams;
-	state: "starting" | "ready";
 	/** Each conversation's current session, by conversation. */
 	slots: Map<string, SessionSlot>;
 	/** Every session this process created, by session id. */
@@ -312,11 +309,6 @@ export class AcpClient {
 		this.options = options;
 		this.cwd = options.cwd;
 		this.log = options.log ?? (() => {});
-	}
-
-	get state(): AcpConnectionState {
-		if (this.disposed) return "disposed";
-		return this.conn?.state ?? "uninitialized";
 	}
 
 	/** What the agent reported in `initialize`, once the handshake completed. */
@@ -664,7 +656,6 @@ export class AcpClient {
 					`${this.options.agent.name} speaks ACP v${info.protocolVersion}; ${CLIENT_NAME} supports v${ACP_PROTOCOL_VERSION}.`,
 				);
 			}
-			conn.state = "ready";
 			this.agentInfo = info;
 			return info;
 		} catch (error) {
@@ -683,7 +674,6 @@ export class AcpClient {
 		});
 		const conn: Connection = {
 			proc,
-			state: "starting",
 			slots: new Map(),
 			sessions: new Map(),
 			commands: new Map(),

@@ -311,9 +311,9 @@ export class LiveTurn {
 	}
 
 	/** Detaches the turn's abort binding and settles any pending Pi tool calls with an error result. */
-	abandon(message: string): void {
+	abandon(): void {
 		this.#bindAbort(undefined);
-		this.#settleAllPiCalls(message);
+		this.#settleAllPiCalls("The turn ended before Pi ran this tool.");
 	}
 
 	/** Streams the turn into one Pi message until the next tool call or the end of the turn. */
@@ -523,7 +523,7 @@ export function createTurnStore(deps: Omit<TurnHost, "onFinish">) {
 			return undefined;
 		},
 		clear(key: string): void {
-			lives.get(key)?.abandon("The turn ended before Pi ran this tool.");
+			lives.get(key)?.abandon();
 			lives.delete(key);
 			claims.get(key)?.abort();
 			claims.delete(key);
@@ -542,7 +542,7 @@ export function createTurnStore(deps: Omit<TurnHost, "onFinish">) {
 			return turn;
 		},
 		abortAll(): void {
-			for (const turn of lives.values()) turn.abandon("The turn ended before Pi ran this tool.");
+			for (const turn of lives.values()) turn.abandon();
 			for (const claim of claims.values()) claim.abort();
 			claims.clear();
 			lives.clear();

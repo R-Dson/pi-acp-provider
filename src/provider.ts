@@ -424,13 +424,17 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const steerKeys = steers.map(keyOf);
 		const image = turn.acp.info?.capabilities.image === true;
 		const steerBlocks = steers.flatMap((steer) => userBlocks(steer, image));
-
+		// Nothing to steer with counts as delivered: the results below go out on their own.
 		let steerDelivered = steerBlocks.length === 0;
+		const deliver = (): void => {
+			steerDelivered = true;
+			pendingSteers.deliver(turn.key, state, steerKeys);
+		};
+
 		// The steer goes first, so the agent has it queued before it reads the tool results.
 		if (!steerDelivered && turn.steering && turn.isRunning) {
 			try {
-				steerDelivered = (await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered";
-				if (steerDelivered) pendingSteers.deliver(turn.key, state, steerKeys);
+				if ((await turn.acp.steer(turn.sessionId, steerBlocks)) === "steered") deliver();
 			} catch (error) {
 				log?.(`${turn.agent.id}: _session/steering failed, falling back: ${errorMessage(error)}`);
 			}
@@ -450,8 +454,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 					"The user sent this while the tool ran. Take it into account now:",
 				);
 				reply.content.push(steerBlock, ...images);
-				steerDelivered = true;
-				pendingSteers.deliver(turn.key, state, steerKeys);
+				deliver();
 			}
 			turn.settlePiCall(result.toolCallId, reply);
 		}

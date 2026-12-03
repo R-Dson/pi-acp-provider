@@ -53,7 +53,6 @@ async function runPrompt(client: AcpClient, text: string, signal?: AbortSignal) 
 test("initialize handshake reaches ready", async () => {
 	const client = makeClient();
 	const info = await client.ensureReady();
-	assert.equal(client.state, "ready");
 	assert.match(info.name, /^fake-agent-/);
 	assert.deepEqual(info.authMethods, [{ id: "fake-login", name: "Fake login", description: "Pretend to sign in" }]);
 });
@@ -346,7 +345,6 @@ test("process crash rejects the prompt and the client respawns on next use", asy
 	const client = makeClient();
 	const firstInfo = await client.ensureReady();
 	await assert.rejects(runPrompt(client, "CRASH now"), /exited unexpectedly/);
-	assert.equal(client.state, "uninitialized");
 	const secondInfo = await client.ensureReady();
 	assert.notEqual(secondInfo.name, firstInfo.name);
 	const { result } = await runPrompt(client, "alive again");
@@ -367,7 +365,6 @@ test("auth_required triggers authenticate with the configured method, then retri
 test("missing command yields a not-found hint naming the agent", async () => {
 	const client = makeClient({ agent: { command: "acp-missing-binary-xyz", args: [] } });
 	await assert.rejects(client.ensureReady(), /Fake agent: command 'acp-missing-binary-xyz' not found/);
-	assert.equal(client.state, "uninitialized");
 });
 
 test("concurrent prompt is rejected while one is in flight", async () => {
@@ -385,7 +382,6 @@ test("disposed client refuses new work", async () => {
 	const client = makeClient();
 	await client.ensureReady();
 	client.dispose();
-	assert.equal(client.state, "disposed");
 	await assert.rejects(client.ensureReady(), /disposed/);
 });
 
@@ -414,7 +410,6 @@ test("parseRpcMessage classifies JSON-RPC shapes", () => {
 test("an agent answering with an unsupported protocol version is rejected", async () => {
 	const client = makeClient({ agent: { env: { FAKE_PROTOCOL: "2" } } });
 	await assert.rejects(client.ensureReady(), /speaks ACP v2; pi-acp-provider supports v1/);
-	assert.equal(client.state, "uninitialized");
 });
 
 test("a parent SIGTERM kills every agent and still terminates the host", async () => {
