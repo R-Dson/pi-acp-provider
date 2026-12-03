@@ -52,7 +52,7 @@ const MAX_OUTPUT_CHARS = 64_000;
 const COLLAPSED_LINES = 12;
 
 /** `rawInput` for the transcript, dropped when too large to be worth keeping. */
-export function compactInput(rawInput: unknown): unknown {
+export function compactInput<T>(rawInput: T): T | undefined {
 	if (rawInput === undefined) {
 		return undefined;
 	}
@@ -75,11 +75,10 @@ function formatJson(value: unknown): string {
 
 function contentBlocksText(items: ReadonlyArray<unknown>): string {
 	return items
-		.map((item) => {
+		.flatMap((item) => {
 			const block = isRecord(item) && item.type === "content" ? item.content : item;
-			return isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : "";
+			return isRecord(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : [];
 		})
-		.filter(Boolean)
 		.join("\n");
 }
 
@@ -139,7 +138,7 @@ export function toToolResult(state: AcpToolState, partial = false) {
 	];
 	const failed = !partial && state.status === "failed";
 	const text = lines.join("\n") || (failed ? "The agent reported this tool call as failed." : "Done.");
-	return { content: [{ type: "text" as const, text }], details, ...(failed ? { isError: true } : {}) };
+	return { content: [{ type: "text" as const, text }], details, ...(failed && { isError: true }) };
 }
 
 type Theme = Parameters<NonNullable<ToolDefinition["renderCall"]>>[1];
@@ -165,6 +164,8 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			return toToolResult(final);
 		},
 		renderCall(rawArgs, theme, context) {
+			// The stored arguments of a mirror call, which `LiveTurn` wrote in this tool's shape.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion
 			const args = rawArgs as AcpToolArgs;
 			const kind = args.kind && args.kind !== "other" ? theme.fg("muted", `${args.kind} `) : "";
 			let text = `${kind}${theme.fg("toolTitle", theme.bold(args.title || "tool"))}`;
@@ -179,6 +180,8 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			return new Text(text, 0, 0);
 		},
 		renderResult(result, { expanded, isPartial }, theme) {
+			// `details` is what `toToolResult` returned for this call.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion
 			const details = result.details as AcpToolDetails | undefined;
 			if (!details) {
 				return new Text("", 0, 0);

@@ -97,7 +97,7 @@ async function refreshOffline(handle: AcpProviderHandle, stored?: Array<Model<Ap
 	await handle.provider.refreshModels?.({
 		allowNetwork: false,
 		signal: new AbortController().signal,
-		...(stored ? { stored: { models: stored, checkedAt: 0 } } : {}),
+		...(stored && { stored: { models: stored, checkedAt: 0 } }),
 		publish: async ({ persist, update }) => {
 			published = (persist?.models ?? []) as Array<Model<Api>>;
 			update?.();
@@ -154,7 +154,7 @@ for (const size of ["1e999", "0", "-5", "12.5", '"200000"', "null"]) {
 		assert.ok((await lastEvent(handle, "USAGE please"))?.type === "done");
 		const published = await refreshOffline(handle);
 		assert.deepEqual(published.map((entry) => [entry.id, entry.contextWindow]), [["fake", 128_000]]);
-		assert.equal(JSON.parse(JSON.stringify(published))[0].contextWindow, 128_000);
+		assert.equal(structuredClone(published)[0]?.contextWindow, 128_000);
 	});
 }
 
@@ -245,7 +245,7 @@ for (const sessionId of [undefined, "conv"]) {
 		const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 		const [fake, other] = handle.provider.getModels();
 		assert.ok(fake && other);
-		const { slow, echo } = await overlapping(handle, { model: fake, ...(sessionId ? { sessionId } : {}) }, { model: other, ...(sessionId ? { sessionId } : {}) });
+		const { slow, echo } = await overlapping(handle, { model: fake, ...(sessionId && { sessionId }) }, { model: other, ...(sessionId && { sessionId }) });
 		assert.ok(slow?.type === "done", `the first stream ends with ${slow?.type}`);
 		assert.match(messageText(slow.message), /Hello world #0/);
 		assert.doesNotMatch(messageText(slow.message), /ECHO/);
@@ -548,7 +548,7 @@ function storeContext(stored?: { models: ReadonlyArray<unknown> }) {
 	const context = {
 		allowNetwork: true,
 		signal: new AbortController().signal,
-		...(stored ? { stored } : {}),
+		...(stored && { stored }),
 		publish: async (publication: { persist?: { models: ReadonlyArray<unknown> } | null; update?: () => void }) => {
 			published = publication.persist ?? undefined;
 			publication.update?.();

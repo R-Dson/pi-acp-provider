@@ -2,6 +2,7 @@ import { getCurrentTools } from "@earendil-works/pi-ai";
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { AcpClient, SessionInstance, SessionSetup } from "./acp-client.ts";
 import { errorMessage, isRecord, sameJson, structuredToolIdentities } from "./acp.ts";
+import type { JsonObject } from "./acp.ts";
 import { PI_MCP_SERVER, deepMerge } from "./config.ts";
 import type { AcpAgentConfig } from "./config.ts";
 import { PiMcpServer, toMcpTool } from "./mcp-server.ts";
@@ -21,7 +22,7 @@ export function createPiToolBridge(deps: {
 	/** Minted MCP nonces: their `served` key and, once `session/new` settles, the ACP session they belong to. */
 	const nonces = new Map<string, { servedKey: string; session?: { agentId: string; sessionId: string; instance: SessionInstance | undefined } }>();
 	/** The MCP nonce minted for each `session/new` params object, until the session is bound or fails. */
-	const mintedNonces = new WeakMap<Record<string, unknown>, string>();
+	const mintedNonces = new WeakMap<JsonObject, string>();
 	let mcp: PiMcpServer | null = null;
 
 	const revokeNonce = (nonce: string): void => {
@@ -139,7 +140,7 @@ export function createPiToolBridge(deps: {
 		return {
 			key,
 			params: (info) => {
-				const params: Record<string, unknown> = {};
+				const params: JsonObject = {};
 				const piOnly = agent.piTools === "pi" && agent.ownToolsOffMeta !== undefined;
 				if (server && agent.piTools !== "off") {
 					const transport = agent.mcpTransport === "http" && info.capabilities.mcpHttp ? "http" : "stdio";

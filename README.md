@@ -332,11 +332,13 @@ Global keys:
 ## Development
 
 Running the test suite requires Node.js 22.6 or newer because `npm test` runs
-the TypeScript test files directly with `--experimental-strip-types`.
+the TypeScript test files directly with `--experimental-strip-types`. Linting
+needs 22.18 or newer, the first 22.x release that can load `oxlint.config.ts`.
 
 ```bash
 npm run typecheck   # strict tsc, no emit
 npm test            # node:test suite against a scripted fake ACP agent (Node 22.6+)
+npm run lint        # oxlint with the @cloudflare/oxlint-config preset (Node 22.18+)
 ```
 
 The fake agent (`test/fake-agent.mjs`) speaks ACP v1 wire shapes and covers

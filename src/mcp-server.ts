@@ -22,13 +22,14 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
-import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
+import type { IncomingMessage, OutgoingHttpHeaders, Server as HttpServer, ServerResponse } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import type { Server as NetServer, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { errorMessage, isRecord, isUnsafeKey, readLines } from "./acp.ts";
+import type { JsonObject } from "./acp.ts";
 import { PI_MCP_SERVER } from "./config.ts";
 import type { McpTransport } from "./config.ts";
 
@@ -44,7 +45,7 @@ const MAX_CONNECTIONS = 256;
 export interface McpTool {
 	name: string;
 	description: string;
-	inputSchema: Record<string, unknown>;
+	inputSchema: JsonObject;
 }
 
 export type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -59,7 +60,7 @@ export interface McpCall {
 	/** The session nonce the call came in on; still minted (not revoked) when the call arrived. */
 	nonce: string;
 	name: string;
-	arguments: Record<string, unknown>;
+	arguments: JsonObject;
 	/** Aborts when the agent cancels the request or disconnects. */
 	signal: AbortSignal;
 }
@@ -82,6 +83,12 @@ type JsonRpcId = string | number;
 
 const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
 
+/** A flattened schema, with a note for the model when it replaced a root combinator. */
+export interface FlattenedSchema {
+	schema: JsonObject;
+	note?: string;
+}
+
 /**
  * Lossy compatibility transform for agents (Claude Code) that drop tools with a
  * top-level combinator. Flattens top-level `anyOf`, `oneOf`, and `allOf` into
@@ -91,13 +98,13 @@ const ROOT_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
  * dropped; the returned note summarizes the top-level parameter groups, and Pi
  * still validates tool arguments against the original schema.
  */
-export function flattenRootCombinators(schema: Record<string, unknown>): { schema: Record<string, unknown>; note?: string } {
+export function flattenRootCombinators(schema: JsonObject): FlattenedSchema {
 	const present = ROOT_COMBINATORS.filter((key) => Array.isArray(schema[key]));
 	if (present.length === 0) {
 		return { schema };
 	}
 	const { anyOf: _anyOf, oneOf: _oneOf, allOf: _allOf, ...rest } = schema;
-	const properties: Record<string, unknown> = {};
+	const properties: JsonObject = {};
 	if (isRecord(schema.properties)) {
 		for (const [name, value] of Object.entries(schema.properties)) {
 			if (!isUnsafeKey(name)) {
@@ -108,7 +115,7 @@ export function flattenRootCombinators(schema: Record<string, unknown>): { schem
 	const required = new Set(Array.isArray(schema.required) ? schema.required.filter((key) => typeof key === "string") : []);
 	const groups: Array<string> = [];
 	for (const key of present) {
-		for (const branch of schema[key] as Array<unknown>) {
+		for (const branch of Array.isArray(schema[key]) ? schema[key] : []) {
 			if (!isRecord(branch)) {
 				continue;
 			}
@@ -128,7 +135,7 @@ export function flattenRootCombinators(schema: Record<string, unknown>): { schem
 			}
 		}
 	}
-	const flat: Record<string, unknown> = { ...rest, type: "object", properties };
+	const flat: JsonObject = { ...rest, type: "object", properties };
 	if (required.size > 0) {
 		flat.required = [...required];
 	} else {
@@ -149,6 +156,8 @@ export function toMcpTool(tool: { name: string; description: string; parameters:
 	// The JSON round trip drops TypeBox's symbol-keyed metadata.
 	let parameters: unknown;
 	try {
+		// structuredClone would throw on a function-valued property instead of dropping it.
+		// oxlint-disable-next-line unicorn/prefer-structured-clone
 		parameters = JSON.parse(JSON.stringify(tool.parameters ?? {}));
 	} catch {
 		return null;
@@ -164,9 +173,10 @@ export function toMcpTool(tool: { name: string; description: string; parameters:
 }
 
 /** Compares two secrets in constant time; hashing first hides their lengths too. */
+const sha256 = (value: string): Buffer => createHash("sha256").update(value).digest();
+
 function secretsEqual(given: string, expected: string): boolean {
-	const digest = (value: string) => createHash("sha256").update(value).digest();
-	return timingSafeEqual(digest(given), digest(expected));
+	return timingSafeEqual(sha256(given), sha256(expected));
 }
 
 /** The request body, or null once it exceeds `limit` bytes; the rest is left unread. Rejects when the client aborts. */
@@ -548,7 +558,7 @@ export class PiMcpServer {
 		if (typeof sessionHeader === "string" && !session) {
 			return void response.writeHead(404).end();
 		}
-		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		const headers: OutgoingHttpHeaders = { "Content-Type": "application/json" };
 		if (initializing && typeof sessionHeader !== "string") {
 			const id = randomBytes(16).toString("hex");
 			session = { nonce, inflight: new Map() };

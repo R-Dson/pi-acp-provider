@@ -3,7 +3,7 @@ import type { ToolCall, Usage, UserMessage } from "@earendil-works/pi-ai";
 import { AcpRpcError } from "./acp-client.ts";
 import type { AcpClient, PromptResult, SessionInstance } from "./acp-client.ts";
 import { emptyToolContent, isFinalStatus, sameJson } from "./acp.ts";
-import type { AcpAgentInfo, AcpSessionUpdate, AcpToolContent } from "./acp.ts";
+import type { AcpAgentInfo, AcpSessionUpdate, AcpToolContent, JsonObject } from "./acp.ts";
 import { PI_MCP_SERVER } from "./config.ts";
 import type { AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
@@ -51,7 +51,7 @@ const endedCleanly = (outcome: TurnOutcome | null): boolean =>
 	outcome !== null && "result" in outcome && outcome.result.kind === "finished" && outcome.result.stopReason === "end_turn";
 
 /** A Pi tool call the agent made over MCP, waiting for Pi's result. */
-type PiToolEvent = { type: "pi_tool_call"; id: string; name: string; arguments: Record<string, unknown> };
+type PiToolEvent = { type: "pi_tool_call"; id: string; name: string; arguments: JsonObject };
 type TurnEvent = AcpSessionUpdate | PiToolEvent;
 
 interface ToolWaiter {
@@ -128,7 +128,8 @@ export function piToolRef(toolName: string | undefined, title: string | undefine
 
 function notifyWaiters(entry: ToolEntry, force = false): void {
 	const final = force || isFinalStatus(entry.state.status);
-	for (const waiter of [...entry.waiters]) {
+	// A copy: settling a waiter removes it from the set.
+	for (const waiter of Array.from(entry.waiters)) {
 		if (final) {
 			entry.waiters.delete(waiter);
 			waiter.resolve(entry.state);
@@ -287,7 +288,7 @@ export class LiveTurn {
 	}
 
 	/** Hands an authenticated MCP `tools/call` to Pi as a tool call in this turn. */
-	handoffPiCall(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<McpCallResult> {
+	handoffPiCall(name: string, args: JsonObject, signal: AbortSignal): Promise<McpCallResult> {
 		const cancelled: McpCallResult = { content: [{ type: "text", text: "The tool call was cancelled." }], isError: true };
 		if (signal.aborted) {
 			return Promise.resolve(cancelled);
@@ -370,7 +371,7 @@ export class LiveTurn {
 				if (!this.#piCalls.has(event.id)) {
 					return;
 				}
-				endAt({ type: "toolCall", id: event.id, name: event.name, arguments: event.arguments as ToolCall["arguments"] });
+				endAt({ type: "toolCall", id: event.id, name: event.name, arguments: event.arguments });
 			} else if (event.type === "tool_call" || event.type === "tool_call_update") {
 				const entry = this.#tools.get(event.toolCallId);
 				if (!entry || entry.piOwned) {
@@ -397,13 +398,15 @@ export class LiveTurn {
 				const args: AcpToolArgs = entry.args
 					? {
 							...entry.args,
-							...(entry.args.locations ? { locations: entry.args.locations.map((location) => ({ ...location })) } : {}),
+							...(entry.args.locations && { locations: entry.args.locations.map((location) => ({ ...location })) }),
 						}
 					: { agent: this.agent.id, title: entry.title ?? "tool" };
 				endAt({
 					type: "toolCall",
 					id,
 					name: ACP_TOOL_NAME,
+					// Built from parsed wire data, so JSON at runtime; `AcpToolArgs` only spells out its known fields.
+					// oxlint-disable-next-line quality/no-chained-type-assertions, typescript/no-unsafe-type-assertion
 					arguments: args as unknown as ToolCall["arguments"],
 				});
 			}
@@ -429,8 +432,8 @@ export class LiveTurn {
 			}
 			noteStreamed(this.#host.syncOf(this), writer.message);
 		};
-		while (this.#buffer.length > 0 && !ended) {
-			consume(this.#buffer.shift()!);
+		for (let event = this.#buffer.shift(); event !== undefined && !ended; event = this.#buffer.shift()) {
+			consume(event);
 		}
 		if (ended) {
 			return;
@@ -469,7 +472,8 @@ export class LiveTurn {
 				reject(new Error("Request was aborted"));
 			};
 			if (signal?.aborted) {
-				return onAbort();
+				onAbort();
+				return;
 			}
 			signal?.addEventListener("abort", onAbort, { once: true });
 			entry.waiters.add(waiter);
@@ -561,7 +565,8 @@ export class LiveTurn {
 
 	#settleAllPiCalls(message: string): void {
 		const result: McpCallResult = { content: [{ type: "text", text: message }], isError: true };
-		for (const id of [...this.#piCalls.keys()]) {
+		// A copy: settling a call removes it from the map.
+		for (const id of Array.from(this.#piCalls.keys())) {
 			this.settlePiCall(id, result);
 		}
 	}

@@ -120,7 +120,7 @@ void test("each agent gets a command that completes and runs its advertised slas
 			const notes: Array<string> = [];
 			const ctx = { model: undefined, ui: { notify: (text: string) => notes.push(text) } };
 			await command.handler("", ctx);
-			assert.match(notes[0] ?? "", /\/fake context  Show context usage/);
+			assert.match(notes[0] ?? "", /\/fake context {2}Show context usage/);
 			await command.handler("session info", ctx);
 			assert.deepEqual(sent, ["/session info"]);
 			assert.equal((models[0] as { id: string }).id, "fake", "switches to the agent first");

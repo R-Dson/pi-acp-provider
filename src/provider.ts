@@ -36,7 +36,7 @@ import type { Api, AssistantMessage, AssistantMessageEventStream, Message, Model
 import { AcpClient, AcpRpcError, abortable } from "./acp-client.ts";
 import type { ServerRequest, SessionInstance, SessionSetup } from "./acp-client.ts";
 import { RPC_INVALID_PARAMS, RPC_METHOD_NOT_FOUND, autoApprove, autoReject, errorMessage, parsePermissionRequest } from "./acp.ts";
-import type { AcpAgentInfo, AcpCommand, AcpPermissionOutcome, AcpPermissionRequest } from "./acp.ts";
+import type { AcpAgentInfo, AcpCommand, AcpPermissionOutcome, AcpPermissionRequest, JsonValue } from "./acp.ts";
 import { deepMerge } from "./config.ts";
 import type { AcpAgentConfig, AcpProviderConfig } from "./config.ts";
 import { addUsage, createMessageWriter, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
@@ -105,6 +105,23 @@ function toMcpResult(message: ToolResultMessage): McpCallResult {
 	return message.isError ? { content, isError: true } : { content };
 }
 
+/** Whether `turn`'s session is still the one its agent client holds under that id. */
+const isCurrent = (turn: LiveTurn): boolean => turn.instance !== undefined && turn.instance === turn.acp.instance(turn.sessionId);
+
+/**
+ * `session/new` params for an isolated request: no Pi tools, and the agent's own tools off whenever it has
+ * a switch for them, whatever `piTools` says, because a summary needs no tools (fail closed).
+ * WARN: agents without `ownToolsOffMeta` (Codex) get the bare params isolated sessions always had, without
+ * `sessionMeta`, and keep their built-in tools; ACP has no generic switch. Their permission requests are
+ * still rejected in `answerServerRequest`, but a tool the agent runs without asking is not stopped.
+ */
+function isolatedSetup(agent: AcpAgentConfig): SessionSetup {
+	return {
+		key: "isolated",
+		params: () => (agent.ownToolsOffMeta ? { _meta: deepMerge(agent.sessionMeta ?? {}, agent.ownToolsOffMeta) } : {}),
+	};
+}
+
 export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandle {
 	const { log } = options;
 	const policy: PermissionPolicy = options.permissionPolicy ?? (async (request) => autoApprove(request));
@@ -122,10 +139,9 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 	const pendingSteers = new PendingSteers();
 	// WARN: session ids repeat once an agent respawns, and a turn parked at a Pi tool call outlives its
 	// process; routing and sync lookups must match the session instance, never the id alone.
-	const isCurrent = (turn: LiveTurn): boolean => turn.instance !== undefined && turn.instance === turn.acp.instance(turn.sessionId);
 	const syncOf = (turn: LiveTurn): SyncState | undefined => (isCurrent(turn) ? sync.get(turnKey(turn.agent.id, turn.sessionId)) : undefined);
 	const turns = createTurnStore({ pendingSteers, syncOf, reportedWindows, log });
-	const bridge = createPiToolBridge({ findLive: turns.find, isCurrent, log });
+	const bridge = createPiToolBridge({ findLive: (predicate) => turns.find(predicate), isCurrent, log });
 	const { isPiToolPermission, mcpServer, updateServedTools, sessionSetup } = bridge;
 
 	const answerServerRequest = async (
@@ -133,7 +149,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		client: AcpClient,
 		isolated: boolean,
 		{ method, params, sessionId, signal }: ServerRequest,
-	): Promise<unknown> => {
+	): Promise<JsonValue> => {
 		if (method !== "session/request_permission") {
 			throw new AcpRpcError(`pi-acp-provider does not support '${method}'`, RPC_METHOD_NOT_FOUND);
 		}
@@ -192,20 +208,6 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		}
 		return client;
 	};
-
-	/**
-	 * `session/new` params for an isolated request: no Pi tools, and the agent's own tools off whenever it has
-	 * a switch for them, whatever `piTools` says, because a summary needs no tools (fail closed).
-	 * WARN: agents without `ownToolsOffMeta` (Codex) get the bare params isolated sessions always had, without
-	 * `sessionMeta`, and keep their built-in tools; ACP has no generic switch. Their permission requests are
-	 * still rejected in `answerServerRequest`, but a tool the agent runs without asking is not stopped.
-	 */
-	function isolatedSetup(agent: AcpAgentConfig): SessionSetup {
-		return {
-			key: "isolated",
-			params: () => (agent.ownToolsOffMeta ? { _meta: deepMerge(agent.sessionMeta ?? {}, agent.ownToolsOffMeta) } : {}),
-		};
-	}
 
 	async function openSession(request: {
 		agent: AcpAgentConfig;

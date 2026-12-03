@@ -12,9 +12,9 @@
 
 import { spawn } from "node:child_process";
 import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
-import { createRequire } from "node:module";
+import packageInfo from "../package.json" with { type: "json" };
 import { ACP_AUTH_REQUIRED, ACP_PROTOCOL_VERSION, RPC_INTERNAL_ERROR, errorMessage, isRecord, parseAvailableCommands, parseConfigOptionUpdate, parseInitializeResult, parseNewSessionResult, parsePromptUsage, parseRpcMessage, parseSessionConfig, parseSessionUpdate, parseSteerOutcome, parseStopReason, readLines } from "./acp.ts";
-import type { AcpAgentInfo, AcpCommand, AcpSessionConfig, AcpSessionUpdate, AcpStopReason, AcpUsage, RpcId } from "./acp.ts";
+import type { AcpAgentInfo, AcpCommand, AcpSessionConfig, AcpSessionUpdate, AcpStopReason, AcpUsage, JsonObject, JsonValue, RpcId } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
 
 export interface ServerRequest {
@@ -26,8 +26,8 @@ export interface ServerRequest {
 	signal: AbortSignal | undefined;
 }
 
-/** Answers server-initiated requests such as `session/request_permission`. */
-export type ServerRequestHandler = (request: ServerRequest) => Promise<unknown>;
+/** Answers server-initiated requests such as `session/request_permission`; the answer becomes the JSON-RPC `result`. */
+export type ServerRequestHandler = (request: ServerRequest) => Promise<JsonValue>;
 
 export interface AcpClientOptions {
 	agent: Pick<AcpAgentConfig, "name" | "command" | "args" | "env" | "authMethod">;
@@ -64,7 +64,7 @@ export interface PromptRequest {
 	instance?: SessionInstance | undefined;
 }
 
-declare const sessionInstanceBrand: unique symbol;
+const sessionInstanceBrand = Symbol("SessionInstance");
 /**
  * One session of one agent process. Session ids repeat across processes (a respawned agent numbers its
  * sessions again), so an id alone can name another conversation's new session.
@@ -97,12 +97,10 @@ const KILL_GRACE_MS = 3000;
 const PARENT_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 const IS_WINDOWS = process.platform === "win32";
 /** Sent as `clientInfo`; read from package.json so it tracks releases. */
-const { name: CLIENT_NAME, version: CLIENT_VERSION } = createRequire(import.meta.url)("../package.json") as {
-	name: string;
-	version: string;
-};
+const { name: CLIENT_NAME, version: CLIENT_VERSION } = packageInfo;
 
-interface SessionState {
+/** A live session's state; the object itself is the `SessionInstance` callers compare. */
+interface SessionState extends SessionInstance {
 	config: AcpSessionConfig;
 	/** The model the session started with, before any switch. */
 	initialModel: string | undefined;
@@ -156,17 +154,33 @@ export interface EnsureSessionOptions {
 
 export interface SessionSetup {
 	key: string;
-	params: (info: AcpAgentInfo) => Record<string, unknown>;
+	params: (info: AcpAgentInfo) => JsonObject;
 	/** Called with the `params` result once its `session/new` returned a session id, or failed (undefined). */
-	settled?: ((params: Record<string, unknown>, sessionId: string | undefined) => void) | undefined;
+	settled?: ((params: JsonObject, sessionId: string | undefined) => void) | undefined;
 }
 
 /** The session settings Pi controls. */
 export type SessionSetting = keyof AcpSessionConfig;
 
 interface PendingRequest {
-	resolve: (result: unknown) => void;
+	resolve: (result: JsonValue) => void;
 	reject: (error: Error) => void;
+}
+
+/** A JSON-RPC 2.0 message on its way to the agent; which fields it has depends on its kind. */
+interface OutgoingMessage {
+	jsonrpc: "2.0";
+	id?: RpcId;
+	method?: string;
+	params?: unknown;
+	result?: JsonValue;
+	error?: { code: number; message: string };
+}
+
+/** A request on the wire: its id, and the response the agent will answer it with. */
+interface SentRequest {
+	id: RpcId;
+	response: Promise<JsonValue>;
 }
 
 /** A cancelled prompt waiting for its `cancelled` response. */
@@ -491,7 +505,7 @@ export class AcpClient {
 
 	/** The current instance of the live session `sessionId`, to bind later calls to it. */
 	instance(sessionId: string): SessionInstance | undefined {
-		return this.conn?.sessions.get(sessionId) as SessionInstance | undefined;
+		return this.conn?.sessions.get(sessionId);
 	}
 
 	/** Throws when `instance` is given and the live session `sessionId` is no longer that instance. */
@@ -666,12 +680,12 @@ export class AcpClient {
 	}
 
 	/** `session/new`, authenticating once with the configured method if the agent asks. */
-	private async newSession(conn: Connection, authenticate: boolean, extra: Record<string, unknown>, setupKey: string): Promise<string> {
+	private async newSession(conn: Connection, authenticate: boolean, extra: JsonObject, setupKey: string): Promise<string> {
 		const create = async () => {
 			const { sessionId, config } = parseNewSessionResult(
 				await this.request("session/new", { cwd: this.cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
 			);
-			conn.sessions.set(sessionId, { config, initialModel: config.model?.currentValue, setupKey });
+			conn.sessions.set(sessionId, { [sessionInstanceBrand]: true, config, initialModel: config.model?.currentValue, setupKey });
 			return sessionId;
 		};
 		try {
@@ -778,17 +792,18 @@ export class AcpClient {
 		this.conn = null;
 		this.ready = null;
 		this.drainTimeouts = 0;
-		for (const sessionId of [...conn.sessions.keys()]) {
+		// Copies: each loop body deletes from the collection it walks.
+		for (const sessionId of Array.from(conn.sessions.keys())) {
 			this.endSession(conn, sessionId);
 		}
 		this.drains.clear();
-		for (const entry of [...this.pending.values()]) {
+		for (const entry of Array.from(this.pending.values())) {
 			entry.reject(reason);
 		}
 		terminate(conn.proc);
 	}
 
-	private write(message: object, conn: Connection | null = this.conn): boolean {
+	private write(message: OutgoingMessage, conn: Connection | null = this.conn): boolean {
 		const stdin = conn?.proc.stdin;
 		if (!stdin?.writable) {
 			return false;
@@ -801,13 +816,13 @@ export class AcpClient {
 		this.write({ jsonrpc: "2.0", method, params });
 	}
 
-	private request(method: string, params: unknown, timeoutMs?: number): Promise<unknown> {
+	private request(method: string, params: unknown, timeoutMs?: number): Promise<JsonValue> {
 		return this.send(method, params, timeoutMs).response;
 	}
 
-	private send(method: string, params: unknown, timeoutMs?: number): { id: RpcId; response: Promise<unknown> } {
+	private send(method: string, params: unknown, timeoutMs?: number): SentRequest {
 		const id = this.nextId++;
-		const response = new Promise<unknown>((resolve, reject) => {
+		const response = new Promise<JsonValue>((resolve, reject) => {
 			let timer: NodeJS.Timeout | undefined;
 			const settle = () => {
 				this.pending.delete(id);
@@ -912,10 +927,10 @@ export class AcpClient {
 		// session has no prompt Pi could approve anything for.
 		const usable = (): boolean =>
 			sessionId !== undefined && this.conn === conn && conn.sessions.has(sessionId) && !this.drains.has(sessionId);
-		const cancelled = { jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } };
+		const cancelled: OutgoingMessage = { jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } };
 		// WARN: replies go to the connection the request came on, never `this.conn`: a restart while the
 		// policy waits would otherwise hand this id to the new process, where it can match its own request.
-		const reply = (message: object): void => {
+		const reply = (message: OutgoingMessage): void => {
 			if (this.conn !== conn) {
 				return;
 			}

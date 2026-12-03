@@ -44,7 +44,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const handle = createAcpProvider({
 		config,
 		log,
-		...(config.autoApproveTools ? {} : { permissionPolicy: interactivePolicy(() => ui) }),
+		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
 	});

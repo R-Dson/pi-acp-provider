@@ -143,22 +143,29 @@ function truncateNewest(text: string, room: number): string {
 	return `${label}${note}\n${body.slice(0, kept)}`;
 }
 
+/** A plain-text transcript, and the messages it shows. */
+export interface Transcript {
+	text: string;
+	shown: Array<Message>;
+}
+
 /** Plain-text transcript of `messages`, newest last, with the messages shown (omitting empty or dropped ones). */
-export function transcriptOf(messages: ReadonlyArray<Message>): { text: string; shown: Array<Message> } {
+export function transcriptOf(messages: ReadonlyArray<Message>): Transcript {
 	const parts = messages.flatMap((message) => {
 		const text = renderMessage(message);
 		return text === null ? [] : [{ message, text }];
 	});
-	if (parts.length === 0) {
+	const newestPart = parts.at(-1);
+	if (newestPart === undefined) {
 		return { text: "", shown: [] };
 	}
-	const newest = parts.at(-1)!.text;
+	const newest = newestPart.text;
 	// Earlier messages are taken from the newest back, each while the text still fits with the whole newest message.
 	let start = parts.length - 1;
 	let earlier = 0;
 	while (start > 0) {
 		const header = start - 1 > 0 ? omissionNote(start - 1).length : 0;
-		const length = earlier + parts[start - 1]!.text.length + 2;
+		const length = earlier + (parts[start - 1]?.text.length ?? 0) + 2;
 		if (header + length + newest.length > MAX_TRANSCRIPT_CHARS) {
 			break;
 		}

@@ -15,6 +15,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { isRecord, isUnsafeKey, oneOf } from "./acp.ts";
+import type { JsonObject } from "./acp.ts";
 
 /**
  * Which tools the agent works with:
@@ -48,9 +49,9 @@ export interface AcpAgentConfig {
 	mcpTransport: McpTransport;
 	systemPrompt: SystemPromptMode;
 	/** Extra `_meta` for `session/new`, for agent-specific session options. */
-	sessionMeta: Record<string, unknown> | undefined;
+	sessionMeta: JsonObject | undefined;
 	/** `_meta` for `session/new` that turns off the agent's own tools; merged in only with `piTools: "pi"`. */
-	ownToolsOffMeta: Record<string, unknown> | undefined;
+	ownToolsOffMeta: JsonObject | undefined;
 }
 
 export interface AcpProviderConfig {
@@ -99,7 +100,11 @@ const BASELINE: Required<Pick<AgentPreset, "piTools" | "mcpTransport" | "systemP
  * name. The provider still checks the agent's advertised capabilities and
  * falls back to the baseline when one is missing.
  */
-export const AGENT_PRESETS: Readonly<Record<string, AgentPreset>> = {
+export interface AgentPresets {
+	readonly [command: string]: AgentPreset;
+}
+
+export const AGENT_PRESETS: AgentPresets = {
 	// Claude Code runs on Pi's tools alone: `tools: []` removes its built-ins,
 	// `strictMcpConfig` ignores MCP servers from its own config, the cloud
 	// connector loader is switched off by env, and Pi's server is pre-approved.
@@ -230,8 +235,8 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 }
 
 /** Merges plain objects key by key; any other value in `override` replaces the base one. */
-export function deepMerge(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
-	const merged: Record<string, unknown> = {};
+export function deepMerge(base: JsonObject, override: JsonObject): JsonObject {
+	const merged: JsonObject = {};
 	for (const [key, value] of Object.entries(base)) {
 		if (!isUnsafeKey(key)) {
 			merged[key] = value;
@@ -247,10 +252,12 @@ export function deepMerge(base: Record<string, unknown>, override: Record<string
 	return merged;
 }
 
+/** `override` merged over `base` when both are set, else whichever is. */
+const mergeMeta = (base: JsonObject | undefined, override: JsonObject | undefined): JsonObject | undefined =>
+	base && override ? deepMerge(base, override) : (override ?? base);
+
 function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 	const preset = presetFor(agent.command);
-	const merge = (base: Record<string, unknown> | undefined, override: Record<string, unknown> | undefined) =>
-		base && override ? deepMerge(base, override) : (override ?? base);
 	return {
 		id,
 		name: agent.name ?? id,
@@ -261,8 +268,8 @@ function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,
 		systemPrompt: agent.systemPrompt ?? preset.systemPrompt ?? BASELINE.systemPrompt,
-		sessionMeta: merge(preset.sessionMeta, agent.sessionMeta),
-		ownToolsOffMeta: merge(preset.ownToolsOffMeta, agent.ownToolsOffMeta),
+		sessionMeta: mergeMeta(preset.sessionMeta, agent.sessionMeta),
+		ownToolsOffMeta: mergeMeta(preset.ownToolsOffMeta, agent.ownToolsOffMeta),
 	};
 }
 

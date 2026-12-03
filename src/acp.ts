@@ -16,7 +16,12 @@ export const RPC_METHOD_NOT_FOUND = -32_601;
 export const RPC_INVALID_PARAMS = -32_602;
 export const RPC_INTERNAL_ERROR = -32_603;
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
+/** A JSON object: what every ACP and MCP payload is until one of the parsers below narrows it. */
+export type JsonObject = { [key: string]: JsonValue };
+export type JsonValue = null | boolean | number | string | ReadonlyArray<JsonValue> | JsonObject;
+
+/** `value` is a JSON object and not an array. The values inside stay `JsonValue` until read through a parser. */
+export function isRecord(value: unknown): value is JsonObject {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -48,7 +53,9 @@ export function readLines(
 	let pending: Array<Buffer> = [];
 	let pendingBytes = 0;
 	const take = (): string => {
-		const raw = pending.length === 1 ? pending[0]! : Buffer.concat(pending);
+		// A lone chunk is decoded in place; copying it would cost a second buffer per line.
+		const only = pending.length === 1 ? pending.at(0) : undefined;
+		const raw = only ?? Buffer.concat(pending);
 		pending = [];
 		pendingBytes = 0;
 		return (raw.at(-1) === 0x0d ? raw.subarray(0, -1) : raw).toString("utf8");
@@ -82,7 +89,7 @@ const optionalString = (value: unknown): string | undefined => (typeof value ===
 
 /** `value` if it is one of `allowed`, else undefined. */
 export function oneOf<T extends string>(allowed: ReadonlyArray<T>, value: unknown): T | undefined {
-	return allowed.includes(value as T) ? (value as T) : undefined;
+	return allowed.find((option) => option === value);
 }
 
 // --- JSON-RPC envelopes ------------------------------------------------------
@@ -97,9 +104,9 @@ export interface RpcError {
 
 /** Incoming JSON-RPC message, classified by shape. */
 export type RpcIncoming =
-	| { kind: "response"; id: RpcId; outcome: { ok: true; result: unknown } | { ok: false; error: RpcError } }
-	| { kind: "request"; id: RpcId; method: string; params: unknown }
-	| { kind: "notification"; method: string; params: unknown };
+	| { kind: "response"; id: RpcId; outcome: { ok: true; result: JsonValue } | { ok: false; error: RpcError } }
+	| { kind: "request"; id: RpcId; method: string; params: JsonValue | undefined }
+	| { kind: "notification"; method: string; params: JsonValue | undefined };
 
 const isRpcId = (value: unknown): value is RpcId => typeof value === "number" || typeof value === "string";
 
@@ -130,7 +137,8 @@ export function parseRpcMessage(value: unknown): RpcIncoming | null {
 			},
 		};
 	}
-	return "result" in value ? { kind: "response", id, outcome: { ok: true, result: value.result } } : null;
+	const { result } = value;
+	return result !== undefined ? { kind: "response", id, outcome: { ok: true, result } } : null;
 }
 
 // --- session/update ----------------------------------------------------------
@@ -197,7 +205,7 @@ export interface AcpCommand {
 }
 
 /** The `update` object of `session/update` params (`{ sessionId, update: { sessionUpdate, ... } }`). */
-const updateOf = (params: unknown): Record<string, unknown> | undefined =>
+const updateOf = (params: unknown): JsonObject | undefined =>
 	isRecord(params) && isRecord(params.update) ? params.update : undefined;
 
 /** `available_commands_update`'s full command list, or null for other updates. */
@@ -269,7 +277,7 @@ function parseLocations(locations: unknown): Array<AcpToolLocation> | undefined 
  * `_meta.claudeCode.toolName`, in that order, each when present.
  * WARN: authorization must check all of them; picking one lets a conflicting other field go unseen.
  */
-export function structuredToolIdentities(record: Record<string, unknown>): Array<unknown> {
+export function structuredToolIdentities(record: JsonObject): Array<unknown> {
 	const meta = isRecord(record._meta) && isRecord(record._meta.claudeCode) ? record._meta.claudeCode : undefined;
 	return [record.name, meta?.toolName].filter((identity) => identity !== undefined);
 }
@@ -307,7 +315,7 @@ export function parseSessionUpdate(params: unknown): AcpSessionUpdate | null {
 			return {
 				type: "usage_update",
 				used: update.used,
-				size: Number.isSafeInteger(update.size) && (update.size as number) > 0 ? (update.size as number) : undefined,
+				size: typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0 ? update.size : undefined,
 			};
 		default:
 			return null;
@@ -399,7 +407,7 @@ export interface AcpAgentCapabilities {
 	steering: boolean;
 }
 
-function parseCapabilities(record: Record<string, unknown>): AcpAgentCapabilities {
+function parseCapabilities(record: JsonObject): AcpAgentCapabilities {
 	const caps = isRecord(record.agentCapabilities) ? record.agentCapabilities : {};
 	const mcp = isRecord(caps.mcpCapabilities) ? caps.mcpCapabilities : {};
 	const prompt = isRecord(caps.promptCapabilities) ? caps.promptCapabilities : {};
@@ -464,7 +472,7 @@ export interface AcpSessionConfig {
 
 const emptySessionConfig = (): AcpSessionConfig => ({ model: undefined, thoughtLevel: undefined });
 
-function parseChoice(record: Record<string, unknown>, value: string): AcpChoice {
+function parseChoice(record: JsonObject, value: string): AcpChoice {
 	return { value, name: optionalString(record.name) ?? value, description: optionalString(record.description) };
 }
 
@@ -542,7 +550,13 @@ export function parseConfigOptionUpdate(params: unknown, previous: AcpSessionCon
 	return update?.sessionUpdate === "config_option_update" ? parseSessionConfig(update, previous) : null;
 }
 
-export function parseNewSessionResult(result: unknown): { sessionId: string; config: AcpSessionConfig } {
+/** What `session/new` answered: the new session's id and the settings it started with. */
+export interface NewSession {
+	sessionId: string;
+	config: AcpSessionConfig;
+}
+
+export function parseNewSessionResult(result: unknown): NewSession {
 	if (!isRecord(result) || typeof result.sessionId !== "string" || result.sessionId.length === 0) {
 		throw new Error("session/new did not return a sessionId");
 	}
@@ -565,17 +579,19 @@ export interface AcpUsage {
 	cacheWrite: number;
 }
 
+/** A token count as the agent reported it when positive and finite, else 0. */
+const tokenCount = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
+
 export function parsePromptUsage(result: unknown): AcpUsage | undefined {
 	const usage = isRecord(result) && isRecord(result.usage) ? result.usage : undefined;
 	if (!usage) {
 		return undefined;
 	}
-	const count = (value: unknown) => (typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0);
 	return {
-		input: count(usage.inputTokens),
-		output: count(usage.outputTokens),
-		cacheRead: count(usage.cachedReadTokens),
-		cacheWrite: count(usage.cachedWriteTokens),
+		input: tokenCount(usage.inputTokens),
+		output: tokenCount(usage.outputTokens),
+		cacheRead: tokenCount(usage.cachedReadTokens),
+		cacheWrite: tokenCount(usage.cachedWriteTokens),
 	};
 }
 

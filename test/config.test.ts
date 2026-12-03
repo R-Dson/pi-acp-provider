@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import type { JsonObject } from "../src/acp.ts";
 import { deepMerge, parseSettings, presetFor, resolveConfig } from "../src/config.ts";
 
 void test("defaults apply when nothing is configured", () => {
@@ -98,7 +99,7 @@ void test("invalid wiring values are dropped", () => {
 void test("presetFor ignores Object.prototype property names and deepMerge ignores prototype-pollution keys", () => {
 	assert.deepEqual(presetFor("toString"), {});
 	assert.deepEqual(presetFor("constructor"), {});
-	const malicious = JSON.parse('{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"safe":{"nested":2}}') as Record<string, unknown>;
+	const malicious = JSON.parse('{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"safe":{"nested":2}}') as JsonObject;
 	const merged = deepMerge({ safe: { base: 1 } }, malicious);
 	assert.deepEqual(merged, { safe: { base: 1, nested: 2 } });
 	assert.equal(({} as Record<string, unknown>).polluted, undefined);

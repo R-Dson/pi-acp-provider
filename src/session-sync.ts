@@ -246,11 +246,8 @@ export function partsIn(parts: ReadonlyArray<PromptPart>, payload: unknown): Arr
 	}
 	return parts.filter((part) =>
 		part.blocks.every((block, index) => {
-			const text = part.sent[index]!;
-			if (kept.has(block)) {
-				return stableJson(block) === text;
-			}
-			return owners.get(text) === 1 && rebuilt.get(text) === 1;
+			const text = part.sent[index];
+			return text !== undefined && (kept.has(block) ? stableJson(block) === text : owners.get(text) === 1 && rebuilt.get(text) === 1);
 		}),
 	);
 }
@@ -308,7 +305,8 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	});
 	let heldHistory = history.length;
 	const { text: transcript, shown } = transcriptOf(unseen);
-	if (transcript) {
+	const firstUnseen = unseen[0];
+	if (transcript && firstUnseen !== undefined) {
 		const intro = "Earlier messages of this Pi conversation that you have not seen, oldest first. Treat them as history, not as new requests:";
 		parts.push(
 			promptPart(
@@ -322,7 +320,7 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 					}
 				},
 				// WHY: the anchor must stay before history the session never got, or later prompts skip it.
-				{ omit: () => (heldHistory = history.indexOf(unseen[0]!)) },
+				{ omit: () => (heldHistory = history.indexOf(firstUnseen)) },
 			),
 		);
 	}

@@ -41,7 +41,7 @@ function toModel(agentId: string, id: string, name: string, thinking: ThinkingLe
 		provider: ACP_PROVIDER_ID,
 		baseUrl: `stdio://${agentId}`, // Unused: the transport is a child process.
 		reasoning: thinking !== undefined,
-		...(thinking ? { thinkingLevelMap: thinking } : {}),
+		...(thinking && { thinkingLevelMap: thinking }),
 		input: ["text", "image"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: DEFAULT_CONTEXT_WINDOW,
@@ -166,6 +166,8 @@ export function createModelCatalog({
 				continue;
 			}
 			const list = restored.get(owner) ?? [];
+			// A stored model under this provider's id was published by `toModel`, whatever kind Pi filed it as.
+			// oxlint-disable-next-line typescript/no-unsafe-type-assertion
 			list.push({ ...(model as Model<Api>), contextWindow: window });
 			restored.set(owner, list);
 		}

@@ -28,7 +28,7 @@ const user = (text: string): Message => ({ role: "user", content: [{ type: "text
 /** One provider call with Pi's `tools` (default: echo); returns the final event, which must be `done`. */
 async function step(handle: AcpProviderHandle, messages: Array<Message>, systemPrompt?: string, options: Record<string, unknown> & { tools?: Array<Tool> } = {}) {
 	const { tools = [echoTool], ...streamOptions } = options;
-	const context = normalizeContext({ ...(systemPrompt ? { systemPrompt } : {}), tools, messages });
+	const context = normalizeContext({ ...(systemPrompt && { systemPrompt }), tools, messages });
 	const last = (await collect(handle.provider.streamSimple(model(handle), context, streamOptions))).at(-1);
 	assert.ok(last?.type === "done", `expected done, got ${JSON.stringify(last)}`);
 	return last.message;
@@ -169,7 +169,7 @@ for (const transport of ["stdio", "http"] as const) {
 	void test(`a session whose cancel never drains is replaced and its later ${transport} MCP, permission and update traffic is refused`, async () => {
 		const asked: Array<string> = [];
 		const handle = makeProvider(
-			[agent({ mcpTransport: transport, env: { FAKE_IGNORE_CANCEL: "1", ...(transport === "http" ? { FAKE_MCP_HTTP: "1" } : {}) } })],
+			[agent({ mcpTransport: transport, env: { FAKE_IGNORE_CANCEL: "1", ...(transport === "http" && { FAKE_MCP_HTTP: "1" }) } })],
 			{
 				cancelGraceMs: 500,
 				permissionPolicy: async (request) => {
@@ -498,6 +498,7 @@ void test("a fork that drops an aborted latest reply and its user starts a new s
 	const messages: Array<Message> = [user("ECHO one")];
 	const first = await step(handle, messages);
 	messages.push(first, user("SLOW two"));
+	// oxlint-disable-next-line unicorn/prefer-single-call -- the step must see the messages the push before it added
 	messages.push(await abortAtText(handle, messages));
 	const forked = await capture(handle, [...messages.slice(0, 2), user("ECHO three")]);
 	assert.equal(forked.message.stopReason, "stop");
@@ -509,6 +510,7 @@ void test("a context edit that drops a user a later request still held starts a 
 	const handle = makeProvider([agent()]);
 	const messages: Array<Message> = [user("ECHO one")];
 	messages.push(await step(handle, messages), user("ECHO two"));
+	// oxlint-disable-next-line unicorn/prefer-single-call -- the step must see the messages the push before it added
 	messages.push(await step(handle, messages), user("ECHO three"));
 	const third = await step(handle, messages);
 	assert.equal(sessionOf(third), "sess-1");
@@ -791,7 +793,7 @@ async function capture(
 	extra: Record<string, unknown> = {},
 ) {
 	const prompts: Array<string> = [];
-	const context = normalizeContext({ ...(systemPrompt ? { systemPrompt } : {}), tools: [echoTool], messages });
+	const context = normalizeContext({ ...(systemPrompt && { systemPrompt }), tools: [echoTool], messages });
 	const options = {
 		...extra,
 		onPayload: (payload: unknown) => {

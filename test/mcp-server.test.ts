@@ -8,6 +8,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import type { JsonObject } from "../src/acp.ts";
 import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
 import type { McpCall, PiMcpServerOptions } from "../src/mcp-server.ts";
 
@@ -213,7 +214,7 @@ function httpEndpoint(server: PiMcpServer) {
 		const response = await fetch(url, {
 			method,
 			headers: session ? { ...headers, "mcp-session-id": session } : headers,
-			...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+			...(method === "POST" && { body: JSON.stringify(body) }),
 			signal: AbortSignal.timeout(2000),
 		});
 		const text = await response.text();
@@ -535,7 +536,7 @@ void test("stdio MCP aborts an in-flight call on disconnect and synchronously on
 });
 
 void test("flattenRootCombinators handles nested combinators, conflicting properties, unsafe keys, and cyclic schemas", () => {
-	const nested: Record<string, unknown> = {
+	const nested: JsonObject = {
 		type: "object",
 		properties: { shared: { type: "string", description: "root wins" } },
 		oneOf: [

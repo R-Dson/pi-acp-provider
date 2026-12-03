@@ -254,7 +254,7 @@ async function openMcp(server) {
 		};
 	}
 	await client.request(1, "initialize", init);
-	await client.notify("notifications/initialized");
+	client.notify("notifications/initialized");
 	return client;
 }
 
@@ -350,7 +350,7 @@ function serverRequest(method, params) {
 function identityFields(nameKnob, metaKnob) {
 	const name = process.env[nameKnob];
 	const meta = process.env[metaKnob];
-	return { ...(name ? { name } : {}), ...(meta ? { _meta: { claudeCode: { toolName: meta } } } : {}) };
+	return { ...(name && { name }), ...(meta && { _meta: { claudeCode: { toolName: meta } } }) };
 }
 
 /** session/request_permission for `toolCallId`, shaped by the FAKE_PERMISSION_* knobs. */
@@ -712,10 +712,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				agentCapabilities: {
 					loadSession: false,
 					promptCapabilities: { image: true },
-					...(process.env.FAKE_MCP_HTTP === "1" ? { mcpCapabilities: { http: true } } : {}),
-					...(process.env.FAKE_SYSPROMPT === "1" ? { sessionCapabilities: { systemPrompt: {} } } : {}),
+					...(process.env.FAKE_MCP_HTTP === "1" && { mcpCapabilities: { http: true } }),
+					...(process.env.FAKE_SYSPROMPT === "1" && { sessionCapabilities: { systemPrompt: {} } }),
 				},
-				...(process.env.FAKE_STEERING === "1" ? { _meta: { steering: { supported: true } } } : {}),
+				...(process.env.FAKE_STEERING === "1" && { _meta: { steering: { supported: true } } }),
 				agentInfo: { name: `fake-agent-${process.pid}`, version: "0.0.1" },
 				authMethods: [{ id: "fake-login", name: "Fake login", description: "Pretend to sign in" }],
 			});
