@@ -331,14 +331,13 @@ Global keys:
 
 ## Development
 
-Running the test suite requires Node.js 22.6 or newer because `npm test` runs
-the TypeScript test files directly with `--experimental-strip-types`. Linting
-needs 22.18 or newer, the first 22.x release that can load `oxlint.config.ts`.
+Development needs Node.js 22.19 or newer: Pi itself requires it, and `engines`
+declares the same. CI runs all three checks on Node 22, 24 and 26.
 
 ```bash
 npm run typecheck   # strict tsc, no emit
-npm test            # node:test suite against a scripted fake ACP agent (Node 22.6+)
-npm run lint        # oxlint with the @cloudflare/oxlint-config preset (Node 22.18+)
+npm test            # node:test suite against a scripted fake ACP agent
+npm run lint        # oxlint with the @cloudflare/oxlint-config preset
 ```
 
 The fake agent (`test/fake-agent.mjs`) speaks ACP v1 wire shapes and covers

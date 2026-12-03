@@ -52,5 +52,8 @@
     "tsrs": "^7.1.0-beta.tsrs9",
     "typebox": "^1.3.27",
     "typescript": "^5.9.0"
+  },
+  "engines": {
+    "node": ">=22.19.0"
   }
 }
