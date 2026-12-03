@@ -1,6 +1,7 @@
 import type { AssistantMessage, AssistantMessageEventStream, ToolCall, Usage } from "@earendil-works/pi-ai";
 import { AcpRpcError } from "./acp-client.ts";
-import { ACP_AUTH_REQUIRED, errorMessage, type AcpAgentInfo, type AcpStopReason, type AcpUsage } from "./acp.ts";
+import { ACP_AUTH_REQUIRED, errorMessage } from "./acp.ts";
+import type { AcpAgentInfo, AcpStopReason, AcpUsage } from "./acp.ts";
 import type { AcpAgentConfig } from "./config.ts";
 
 export const zeroUsage = (): Usage => ({
@@ -33,7 +34,9 @@ export function addUsage(total: Usage, usage: AcpUsage | undefined, contextUsed?
 	}
 	total.totalTokens = contextUsed;
 	const prompt = total.input + total.cacheRead + total.cacheWrite;
-	if (prompt <= contextUsed) return;
+	if (prompt <= contextUsed) {
+		return;
+	}
 	// WHY: scaling keeps the agent's input/cache split (its cache hit ratio) while making the parts add up
 	// to the real context; ACP reports no per-call breakdown to pick the last call's numbers from instead.
 	const scale = contextUsed / prompt;
@@ -51,14 +54,18 @@ export function createMessageWriter(stream: AssistantMessageEventStream, message
 	let open: { type: "text" | "thinking"; contentIndex: number; content: string } | null = null;
 
 	const close = (): void => {
-		if (!open) return;
+		if (!open) {
+			return;
+		}
 		const { type, contentIndex, content } = open;
 		stream.push({ type: `${type}_end`, contentIndex, content, partial: message });
 		open = null;
 	};
 
 	const append = (type: "text" | "thinking", delta: string): void => {
-		if (!delta) return;
+		if (!delta) {
+			return;
+		}
 		if (open?.type !== type) {
 			close();
 			open = { type, contentIndex: message.content.length, content: "" };
@@ -67,15 +74,20 @@ export function createMessageWriter(stream: AssistantMessageEventStream, message
 		}
 		open.content += delta;
 		const block = message.content[open.contentIndex];
-		if (block?.type === "text") block.text = open.content;
-		else if (block?.type === "thinking") block.thinking = open.content;
+		if (block?.type === "text") {
+			block.text = open.content;
+		} else if (block?.type === "thinking") {
+			block.thinking = open.content;
+		}
 		stream.push({ type: `${type}_delta`, contentIndex: open.contentIndex, delta, partial: message });
 	};
 
 	let settled = false;
 	/** Closes the open block and ends the stream; later calls are ignored. */
 	const settle = (push: () => void): void => {
-		if (settled) return;
+		if (settled) {
+			return;
+		}
 		settled = true;
 		close();
 		push();
@@ -93,7 +105,9 @@ export function createMessageWriter(stream: AssistantMessageEventStream, message
 		});
 	const done = (reason: "stop" | "length", usage?: Usage): void =>
 		settle(() => {
-			if (usage) message.usage = usage;
+			if (usage) {
+				message.usage = usage;
+			}
 			message.stopReason = reason;
 			stream.push({ type: "done", reason, message });
 		});
@@ -112,7 +126,9 @@ export type MessageWriter = ReturnType<typeof createMessageWriter>;
 /** Explains `auth_required`, listing the methods the agent advertised. */
 function authHint(agent: AcpAgentConfig, info: AcpAgentInfo | null): string {
 	const methods = info?.authMethods ?? [];
-	if (methods.length === 0) return `${agent.name} requires authentication. Sign in with the agent's own CLI, then retry.`;
+	if (methods.length === 0) {
+		return `${agent.name} requires authentication. Sign in with the agent's own CLI, then retry.`;
+	}
 	const list = methods
 		.map((method) => `'${method.id}' (${method.name}${method.description ? `: ${method.description}` : ""})`)
 		.join(", ");

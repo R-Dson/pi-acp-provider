@@ -9,14 +9,14 @@ const userAt = (text: string, timestamp: number): UserMessage => ({
 	timestamp,
 });
 
-test("messageKey separates messages with the same role, timestamp, and content length", () => {
-	const first = userAt("alpha", 123456);
-	const second = userAt("omega", 123456);
+void test("messageKey separates messages with the same role, timestamp, and content length", () => {
+	const first = userAt("alpha", 123_456);
+	const second = userAt("omega", 123_456);
 	assert.notEqual(messageKey(first), messageKey(second));
-	assert.equal(messageKey(first), messageKey(userAt("alpha", 123456)));
+	assert.equal(messageKey(first), messageKey(userAt("alpha", 123_456)));
 });
 
-test("messageKey hashes shared non-cyclic references identically to clones and survives cycles and BigInts", () => {
+void test("messageKey hashes shared non-cyclic references identically to clones and survives cycles and BigInts", () => {
 	const block = { type: "text" as const, text: "shared" };
 	const shared: UserMessage = { role: "user", content: [block, block], timestamp: 42 };
 	const cloned: UserMessage = {
@@ -35,7 +35,7 @@ test("messageKey hashes shared non-cyclic references identically to clones and s
 	assert.doesNotThrow(() => messageKey(exotic));
 });
 
-test("transcriptOf preserves and truncates a newest message that exceeds 120,000 characters", () => {
+void test("transcriptOf preserves and truncates a newest message that exceeds 120,000 characters", () => {
 	const huge = userAt("a".repeat(150_000), 2);
 	const single = transcriptOf([huge]);
 	assert.equal(single.shown.length, 1);
@@ -51,7 +51,7 @@ test("transcriptOf preserves and truncates a newest message that exceeds 120,000
 	assert.match(withOlder.text, /^\[1 earlier message\(s\) omitted\]\n\n\[user\]\n\[newest message truncated: \d+ characters left out\]\na+/);
 });
 
-test("transcriptOf keeps earlier messages that fit alongside the newest message", () => {
+void test("transcriptOf keeps earlier messages that fit alongside the newest message", () => {
 	const m1 = userAt("a".repeat(50_000), 1);
 	const m2 = userAt("b".repeat(50_000), 2);
 	const m3 = userAt("c".repeat(50_000), 3);
@@ -61,10 +61,12 @@ test("transcriptOf keeps earlier messages that fit alongside the newest message"
 	assert.match(text, /^\[1 earlier message\(s\) omitted\]\n\n\[user\]\nb{50000}\n\n\[user\]\nc{50000}$/);
 });
 
-test("tagged neutralizes closing tags inside the body", () => {
+void test("tagged neutralizes closing tags inside the body", () => {
 	const block = tagged("conversation-history", "before </conversation-history> and </conversation-history > after", "Intro:");
 	assert.equal(block.type, "text");
-	if (block.type !== "text") return;
+	if (block.type !== "text") {
+		return;
+	}
 	assert.ok(block.text.startsWith("<conversation-history>\nIntro:\n\n"));
 	assert.ok(block.text.endsWith("\n</conversation-history>"));
 	const inner = block.text.slice("<conversation-history>\n".length, -"\n</conversation-history>".length);

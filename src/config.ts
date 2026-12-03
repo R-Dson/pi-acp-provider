@@ -14,7 +14,8 @@
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
-import { isRecord } from "./acp.ts";
+import { isRecord, isUnsafeKey, oneOf } from "./acp.ts";
+import type { JsonObject } from "./acp.ts";
 
 /**
  * Which tools the agent works with:
@@ -40,7 +41,7 @@ export interface AcpAgentConfig {
 	/** Display name in the model picker and error messages. */
 	name: string;
 	command: string;
-	args: string[];
+	args: Array<string>;
 	env: Record<string, string>;
 	/** `authenticate` method to use when the agent reports `auth_required`. */
 	authMethod: string | undefined;
@@ -48,13 +49,13 @@ export interface AcpAgentConfig {
 	mcpTransport: McpTransport;
 	systemPrompt: SystemPromptMode;
 	/** Extra `_meta` for `session/new`, for agent-specific session options. */
-	sessionMeta: Record<string, unknown> | undefined;
+	sessionMeta: JsonObject | undefined;
 	/** `_meta` for `session/new` that turns off the agent's own tools; merged in only with `piTools: "pi"`. */
-	ownToolsOffMeta: Record<string, unknown> | undefined;
+	ownToolsOffMeta: JsonObject | undefined;
 }
 
 export interface AcpProviderConfig {
-	agents: AcpAgentConfig[];
+	agents: Array<AcpAgentConfig>;
 	autoApproveTools: boolean;
 	/** Bounds `initialize`, `session/new`, and session setting changes. */
 	handshakeTimeoutMs: number;
@@ -99,7 +100,11 @@ const BASELINE: Required<Pick<AgentPreset, "piTools" | "mcpTransport" | "systemP
  * name. The provider still checks the agent's advertised capabilities and
  * falls back to the baseline when one is missing.
  */
-export const AGENT_PRESETS: Readonly<Record<string, AgentPreset>> = {
+export interface AgentPresets {
+	readonly [command: string]: AgentPreset;
+}
+
+export const AGENT_PRESETS: AgentPresets = {
 	// Claude Code runs on Pi's tools alone: `tools: []` removes its built-ins,
 	// `strictMcpConfig` ignores MCP servers from its own config, the cloud
 	// connector loader is switched off by env, and Pi's server is pre-approved.
@@ -128,54 +133,80 @@ export function presetFor(command: string): AgentPreset {
 	return Object.hasOwn(AGENT_PRESETS, name) ? (AGENT_PRESETS[name] ?? {}) : {};
 }
 
-const isStringArray = (value: unknown): value is string[] =>
+const isStringArray = (value: unknown): value is Array<string> =>
 	Array.isArray(value) && value.every((item) => typeof item === "string");
 
 function parseStringRecord(value: unknown): Record<string, string> | undefined {
-	if (!isRecord(value)) return undefined;
+	if (!isRecord(value)) {
+		return undefined;
+	}
 	const entries = Object.entries(value);
 	const strings = entries.filter((entry): entry is [string, string] => typeof entry[1] === "string");
 	return strings.length === entries.length ? Object.fromEntries(strings) : undefined;
 }
 
-function oneOf<T extends string>(allowed: readonly T[], value: unknown): T | undefined {
-	return allowed.includes(value as T) ? (value as T) : undefined;
-}
-
 function parseAgent(value: unknown): AcpAgentSettings | undefined {
-	if (!isRecord(value) || typeof value.command !== "string" || !value.command) return undefined;
+	if (!isRecord(value) || typeof value.command !== "string" || !value.command) {
+		return undefined;
+	}
 	const agent: AcpAgentSettings = { command: value.command };
-	if (typeof value.name === "string" && value.name) agent.name = value.name;
-	if (isStringArray(value.args)) agent.args = value.args;
+	if (typeof value.name === "string" && value.name) {
+		agent.name = value.name;
+	}
+	if (isStringArray(value.args)) {
+		agent.args = value.args;
+	}
 	const env = parseStringRecord(value.env);
-	if (env) agent.env = env;
-	if (typeof value.authMethod === "string" && value.authMethod) agent.authMethod = value.authMethod;
+	if (env) {
+		agent.env = env;
+	}
+	if (typeof value.authMethod === "string" && value.authMethod) {
+		agent.authMethod = value.authMethod;
+	}
 	const piTools = oneOf(["off", "both", "pi"] as const, value.piTools);
-	if (piTools) agent.piTools = piTools;
+	if (piTools) {
+		agent.piTools = piTools;
+	}
 	const mcpTransport = oneOf(["stdio", "http"] as const, value.mcpTransport);
-	if (mcpTransport) agent.mcpTransport = mcpTransport;
+	if (mcpTransport) {
+		agent.mcpTransport = mcpTransport;
+	}
 	const systemPrompt = oneOf(["off", "prompt", "session"] as const, value.systemPrompt);
-	if (systemPrompt) agent.systemPrompt = systemPrompt;
-	if (isRecord(value.sessionMeta)) agent.sessionMeta = value.sessionMeta;
-	if (isRecord(value.ownToolsOffMeta)) agent.ownToolsOffMeta = value.ownToolsOffMeta;
+	if (systemPrompt) {
+		agent.systemPrompt = systemPrompt;
+	}
+	if (isRecord(value.sessionMeta)) {
+		agent.sessionMeta = value.sessionMeta;
+	}
+	if (isRecord(value.ownToolsOffMeta)) {
+		agent.ownToolsOffMeta = value.ownToolsOffMeta;
+	}
 	return agent;
 }
 
 /** Keeps only well-typed keys; invalid agents and values are dropped. */
 export function parseSettings(value: unknown): AcpSettings {
-	if (!isRecord(value)) return {};
+	if (!isRecord(value)) {
+		return {};
+	}
 	const settings: AcpSettings = {};
 	if (isRecord(value.agents)) {
-		const agents = Object.entries(value.agents).flatMap(([id, raw]): [string, AcpAgentSettings][] => {
+		const agents = Object.entries(value.agents).flatMap(([id, raw]): Array<[string, AcpAgentSettings]> => {
 			const agent = parseAgent(raw);
 			return id && agent ? [[id, agent]] : [];
 		});
 		settings.agents = Object.fromEntries(agents);
 	}
-	if (typeof value.autoApproveTools === "boolean") settings.autoApproveTools = value.autoApproveTools;
-	if (typeof value.nativeTools === "boolean") settings.nativeTools = value.nativeTools;
+	if (typeof value.autoApproveTools === "boolean") {
+		settings.autoApproveTools = value.autoApproveTools;
+	}
+	if (typeof value.nativeTools === "boolean") {
+		settings.nativeTools = value.nativeTools;
+	}
 	const timeout = value.handshakeTimeoutMs;
-	if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) settings.handshakeTimeoutMs = timeout;
+	if (typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0) {
+		settings.handshakeTimeoutMs = timeout;
+	}
 	return settings;
 }
 
@@ -203,26 +234,30 @@ function parseBooleanFlag(value: string | undefined): boolean | undefined {
 	}
 }
 
-const UNSAFE_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
 /** Merges plain objects key by key; any other value in `override` replaces the base one. */
-export function deepMerge(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
-	const merged: Record<string, unknown> = {};
+export function deepMerge(base: JsonObject, override: JsonObject): JsonObject {
+	const merged: JsonObject = {};
 	for (const [key, value] of Object.entries(base)) {
-		if (!UNSAFE_MERGE_KEYS.has(key)) merged[key] = value;
+		if (!isUnsafeKey(key)) {
+			merged[key] = value;
+		}
 	}
 	for (const [key, value] of Object.entries(override)) {
-		if (UNSAFE_MERGE_KEYS.has(key)) continue;
+		if (isUnsafeKey(key)) {
+			continue;
+		}
 		const current = Object.hasOwn(merged, key) ? merged[key] : undefined;
 		merged[key] = isRecord(current) && isRecord(value) ? deepMerge(current, value) : value;
 	}
 	return merged;
 }
 
+/** `override` merged over `base` when both are set, else whichever is. */
+const mergeMeta = (base: JsonObject | undefined, override: JsonObject | undefined): JsonObject | undefined =>
+	base && override ? deepMerge(base, override) : (override ?? base);
+
 function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 	const preset = presetFor(agent.command);
-	const merge = (base: Record<string, unknown> | undefined, override: Record<string, unknown> | undefined) =>
-		base && override ? deepMerge(base, override) : (override ?? base);
 	return {
 		id,
 		name: agent.name ?? id,
@@ -233,8 +268,8 @@ function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,
 		systemPrompt: agent.systemPrompt ?? preset.systemPrompt ?? BASELINE.systemPrompt,
-		sessionMeta: merge(preset.sessionMeta, agent.sessionMeta),
-		ownToolsOffMeta: merge(preset.ownToolsOffMeta, agent.ownToolsOffMeta),
+		sessionMeta: mergeMeta(preset.sessionMeta, agent.sessionMeta),
+		ownToolsOffMeta: mergeMeta(preset.ownToolsOffMeta, agent.ownToolsOffMeta),
 	};
 }
 

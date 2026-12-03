@@ -169,7 +169,9 @@ async function openMcp(server) {
 	let client;
 	if (server.type === "http") {
 		const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
-		for (const header of server.headers ?? []) headers[header.name] = header.value;
+		for (const header of server.headers ?? []) {
+			headers[header.name] = header.value;
+		}
 		let mcpSession = null;
 		const activeFetches = new Set();
 		const post = async (body) => {
@@ -183,8 +185,12 @@ async function openMcp(server) {
 					signal: controller.signal,
 				});
 				mcpSession = response.headers.get("mcp-session-id") ?? mcpSession;
-				if (response.status === 202) return null;
-				if (!response.ok) return { error: { message: `HTTP ${response.status}` } };
+				if (response.status === 202) {
+					return null;
+				}
+				if (!response.ok) {
+					return { error: { message: `HTTP ${response.status}` } };
+				}
 				return await response.json();
 			} catch (error) {
 				return { error: { message: String(error) } };
@@ -197,13 +203,17 @@ async function openMcp(server) {
 			request: (id, method, params) => post({ jsonrpc: "2.0", id, method, params }),
 			notify: (method, params) => post({ jsonrpc: "2.0", method, params }),
 			close() {
-				for (const controller of activeFetches) controller.abort();
+				for (const controller of activeFetches) {
+					controller.abort();
+				}
 				activeFetches.clear();
 			},
 		};
 	} else {
 		const env = { ...process.env };
-		for (const entry of server.env ?? []) env[entry.name] = entry.value;
+		for (const entry of server.env ?? []) {
+			env[entry.name] = entry.value;
+		}
 		const child = spawn(server.command, server.args, { env, stdio: ["pipe", "pipe", "inherit"] });
 		const waiters = new Map();
 		const notifications = [];
@@ -219,11 +229,15 @@ async function openMcp(server) {
 		});
 		child.on("exit", () => {
 			closed = true;
-			for (const resolve of waiters.values()) resolve({ error: { message: "connection closed" } });
+			for (const resolve of waiters.values()) {
+				resolve({ error: { message: "connection closed" } });
+			}
 			waiters.clear();
 		});
 		const write = (message) => {
-			if (!closed) child.stdin.write(JSON.stringify(message) + "\n");
+			if (!closed) {
+				child.stdin.write(JSON.stringify(message) + "\n");
+			}
 		};
 		child.stdin.on("error", () => {});
 		client = {
@@ -240,7 +254,7 @@ async function openMcp(server) {
 		};
 	}
 	await client.request(1, "initialize", init);
-	await client.notify("notifications/initialized");
+	client.notify("notifications/initialized");
 	return client;
 }
 
@@ -336,7 +350,7 @@ function serverRequest(method, params) {
 function identityFields(nameKnob, metaKnob) {
 	const name = process.env[nameKnob];
 	const meta = process.env[metaKnob];
-	return { ...(name ? { name } : {}), ...(meta ? { _meta: { claudeCode: { toolName: meta } } } : {}) };
+	return { ...(name && { name }), ...(meta && { _meta: { claudeCode: { toolName: meta } } }) };
 }
 
 /** session/request_permission for `toolCallId`, shaped by the FAKE_PERMISSION_* knobs. */
@@ -353,7 +367,9 @@ function askPermission(sessionId, toolCallId, title) {
 }
 
 async function callReport() {
-	if (!lastCall) return "CANCELLEDCALL<<<none>>>";
+	if (!lastCall) {
+		return "CANCELLEDCALL<<<none>>>";
+	}
 	const { answer, cancelSeen } = lastCall;
 	const cancelled = await Promise.race([cancelSeen.then(() => true), sleep(2000).then(() => false)]);
 	const text = await Promise.race([answer, sleep(2000).then(() => "timeout")]);
@@ -375,7 +391,9 @@ async function handlePrompt(message) {
 		cancelSeen: cancelSeen.promise,
 		markCancelSeen: cancelSeen.resolve,
 		finish(stopReason) {
-			if (this.finished) return;
+			if (this.finished) {
+				return;
+			}
 			this.finished = true;
 			reply(message.id, { stopReason });
 		},
@@ -384,24 +402,27 @@ async function handlePrompt(message) {
 	const stepDelay = text.includes("SLOW") ? 150 : 5;
 
 	if (text.includes("LONGLOOP")) {
-		if (!text.includes("NOUPDATE")) update(sessionId, { sessionUpdate: "usage_update", used: 100000, size: 128000 });
+		if (!text.includes("NOUPDATE")) {
+			update(sessionId, { sessionUpdate: "usage_update", used: 100_000, size: 128_000 });
+		}
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
 		return reply(message.id, {
 			stopReason: "end_turn",
-			usage: { inputTokens: 2000, outputTokens: 9000, cachedReadTokens: 4869752, cachedWriteTokens: 120000, totalTokens: 5000752 },
+			usage: { inputTokens: 2000, outputTokens: 9000, cachedReadTokens: 4_869_752, cachedWriteTokens: 120_000, totalTokens: 5_000_752 },
 		});
 	}
 	if (text.includes("USAGE")) {
 		const rawSize = process.env.FAKE_USAGE_SIZE;
-		if (rawSize === undefined) update(sessionId, { sessionUpdate: "usage_update", used: 1234, size: 200000 });
-		else {
+		if (rawSize === undefined) {
+			update(sessionId, { sessionUpdate: "usage_update", used: 1234, size: 200_000 });
+		} else {
 			const line = JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "usage_update", used: 1234, size: "__SIZE__" } } });
 			process.stdout.write(line.replace('"__SIZE__"', rawSize) + "\n");
 		}
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
 		return reply(message.id, {
 			stopReason: "end_turn",
-			usage: { inputTokens: 10, outputTokens: 20, cachedReadTokens: 30000, cachedWriteTokens: 40, totalTokens: 30070 },
+			usage: { inputTokens: 10, outputTokens: 20, cachedReadTokens: 30_000, cachedWriteTokens: 40, totalTokens: 30_070 },
 		});
 	}
 	if (text === "/context") {
@@ -484,7 +505,9 @@ async function handlePrompt(message) {
 		if (process.env.FAKE_MCP_CANCEL === "1" || process.env.FAKE_MCP_GIVEUP === "1") {
 			// WHY: long enough for the provider to hand the call to Pi before the agent stops waiting.
 			await sleep(50);
-			if (process.env.FAKE_MCP_CANCEL === "1") client.notify("notifications/cancelled", { requestId: CALL_ID, reason: "timeout" });
+			if (process.env.FAKE_MCP_CANCEL === "1") {
+				client.notify("notifications/cancelled", { requestId: CALL_ID, reason: "timeout" });
+			}
 			const settled =
 				process.env.FAKE_MCP_CANCEL === "1"
 					? await Promise.race([pending, sleep(300).then(() => ({ error: { message: "still pending" } }))])
@@ -504,7 +527,9 @@ async function handlePrompt(message) {
 		const response = await pending;
 		client.close();
 		// WHY: a prompt that already answered `cancelled` sends nothing more, or it would reach the next one.
-		if (turn.finished) return;
+		if (turn.finished) {
+			return;
+		}
 		const result = response.result ?? { content: [{ type: "text", text: callText(response) }], isError: true };
 		update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: result.isError ? "failed" : "completed" });
 		const resultText = callText(response);
@@ -528,16 +553,24 @@ async function handlePrompt(message) {
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `BADPERM<<<missing=${missing};number=${number}>>>` } });
 		return turn.finish("end_turn");
 	}
-	if (text.includes("AUTH")) return replyError(message.id, -32000, "Authentication required");
-	if (text.includes("RPCERROR")) return replyError(message.id, -32603, "fake rpc failure");
+	if (text.includes("AUTH")) {
+		return replyError(message.id, -32_000, "Authentication required");
+	}
+	if (text.includes("RPCERROR")) {
+		return replyError(message.id, -32_603, "fake rpc failure");
+	}
 
 	let approved = null;
 	if (text.includes("PERMISSION")) {
 		const response = await askPermission(sessionId, "t0", "rm -rf build");
 		const outcome = response.result?.outcome ?? {};
 		approved = outcome.outcome === "selected" ? outcome.optionId : outcome.outcome ?? "error";
-		if (turn.cancelled) cancelledPermission = approved;
-		if (turn.finished || turn.cancelled) return;
+		if (turn.cancelled) {
+			cancelledPermission = approved;
+		}
+		if (turn.finished || turn.cancelled) {
+			return;
+		}
 	}
 
 	const steps = [
@@ -614,13 +647,17 @@ async function handlePrompt(message) {
 				{ sessionUpdate: "tool_call_update", toolCallId: "f1", status: "completed", content: [{ type: "content", content: { type: "text", text: "ok before failure" } }] },
 			);
 			for (const step of steps) {
-				if (turn.finished) return;
+				if (turn.finished) {
+					return;
+				}
 				update(sessionId, step);
 				await sleep(stepDelay);
 			}
-			if (turn.finished) return;
+			if (turn.finished) {
+				return;
+			}
 			turn.finished = true;
-			return replyError(message.id, -32603, "failed between tools");
+			return replyError(message.id, -32_603, "failed between tools");
 		}
 		if (text.includes("ENRICH")) {
 			steps.length = 0;
@@ -642,9 +679,13 @@ async function handlePrompt(message) {
 			);
 		}
 	for (const step of steps) {
-		if (turn.finished || turn.cancelled) return;
+		if (turn.finished || turn.cancelled) {
+			return;
+		}
 		update(sessionId, step);
-		if (step.status === "completed" && text.includes("CRASH")) process.exit(3);
+		if (step.status === "completed" && text.includes("CRASH")) {
+			process.exit(3);
+		}
 		await sleep(stepDelay);
 	}
 	promptCounter++;
@@ -671,29 +712,29 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				agentCapabilities: {
 					loadSession: false,
 					promptCapabilities: { image: true },
-					...(process.env.FAKE_MCP_HTTP === "1" ? { mcpCapabilities: { http: true } } : {}),
-					...(process.env.FAKE_SYSPROMPT === "1" ? { sessionCapabilities: { systemPrompt: {} } } : {}),
+					...(process.env.FAKE_MCP_HTTP === "1" && { mcpCapabilities: { http: true } }),
+					...(process.env.FAKE_SYSPROMPT === "1" && { sessionCapabilities: { systemPrompt: {} } }),
 				},
-				...(process.env.FAKE_STEERING === "1" ? { _meta: { steering: { supported: true } } } : {}),
+				...(process.env.FAKE_STEERING === "1" && { _meta: { steering: { supported: true } } }),
 				agentInfo: { name: `fake-agent-${process.pid}`, version: "0.0.1" },
 				authMethods: [{ id: "fake-login", name: "Fake login", description: "Pretend to sign in" }],
 			});
 			break;
 		case "authenticate":
 			if (message.params?.methodId !== "fake-login") {
-				replyError(message.id, -32602, "unknown auth method");
+				replyError(message.id, -32_602, "unknown auth method");
 				break;
 			}
 			authenticated = true;
 			reply(message.id, {});
 			break;
 		case "session/new":
-			if (!authenticated) replyError(message.id, -32000, "Authentication required");
-			else if (++sessionNewCounter === Number(process.env.FAKE_FAIL_SESSION_N)) {
+			if (!authenticated) {
+				replyError(message.id, -32_000, "Authentication required");
+			} else if (++sessionNewCounter === Number(process.env.FAKE_FAIL_SESSION_N)) {
 				const { id } = message;
-				setTimeout(() => replyError(id, -32603, "fake session/new failure"), Number(process.env.FAKE_FAIL_SESSION_DELAY ?? 0));
-			}
-			else {
+				setTimeout(() => replyError(id, -32_603, "fake session/new failure"), Number(process.env.FAKE_FAIL_SESSION_DELAY ?? 0));
+			} else {
 				const sessionId = `sess-${++sessionCounter}`;
 				sessionParams.set(sessionId, message.params);
 				reply(message.id, { sessionId, ...sessionExtras() });
@@ -709,7 +750,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 		case "session/set_config_option": {
 			const { configId, value } = message.params;
 			if (MODELS !== "config" || (configId !== "model" && configId !== "effort")) {
-				replyError(message.id, -32602, "unknown config option");
+				replyError(message.id, -32_602, "unknown config option");
 				break;
 			}
 			const { id } = message;
@@ -718,24 +759,31 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				reply(id, { configOptions: configOptions() });
 			};
 			const delay = Number(process.env.FAKE_SETTING_DELAY ?? 0);
-			if (delay > 0) setTimeout(apply, delay);
-			else apply();
+			if (delay > 0) {
+				setTimeout(apply, delay);
+			} else {
+				apply();
+			}
 			break;
 		}
 		case "session/set_model":
-			if (MODELS !== "legacy") replyError(message.id, -32601, "Method not found");
-			else {
+			if (MODELS !== "legacy") {
+				replyError(message.id, -32_601, "Method not found");
+			} else {
 				settings.model = message.params.modelId;
 				reply(message.id, {});
 			}
 			break;
 		case "session/prompt":
-			if (FAIL_PROMPTS.has(++promptRequests)) replyError(message.id, -32603, `fake one-shot rejection of prompt #${promptRequests}`);
-			else void handlePrompt(message);
+			if (FAIL_PROMPTS.has(++promptRequests)) {
+				replyError(message.id, -32_603, `fake one-shot rejection of prompt #${promptRequests}`);
+			} else {
+				void handlePrompt(message);
+			}
 			break;
 		case "_session/steering": {
 			if (process.env.FAKE_STEERING !== "1") {
-				replyError(message.id, -32601, "Method not found");
+				replyError(message.id, -32_601, "Method not found");
 				break;
 			}
 			const steerText = (message.params.prompt ?? []).map((block) => block?.text ?? "").join("");
@@ -743,20 +791,30 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			if (running && !running.finished) {
 				steered.push(steerText);
 				reply(message.id, { outcome: "steered" });
-			} else reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });
+			} else {
+				reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });
+			}
 			break;
 		}
 		case "session/cancel": {
 			const running = activePrompts.get(message.params?.sessionId);
 			running?.markCancelSeen();
-			if (!running || running.finished) break;
+			if (!running || running.finished) {
+				break;
+			}
 			running.cancelled = true;
-			if (running.ignoreCancel) linger(running);
-			else if (CANCEL_LAG > 0) void lagThenCancel(running);
-			else running.finish("cancelled");
+			if (running.ignoreCancel) {
+				linger(running);
+			} else if (CANCEL_LAG > 0) {
+				void lagThenCancel(running);
+			} else {
+				running.finish("cancelled");
+			}
 			break;
 		}
 		default:
-			if (message.id !== undefined) replyError(message.id, -32601, `Method not found: ${message.method}`);
+			if (message.id !== undefined) {
+				replyError(message.id, -32_601, `Method not found: ${message.method}`);
+			}
 	}
 });

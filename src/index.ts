@@ -8,11 +8,13 @@
  */
 
 import { join } from "node:path";
-import { getAgentDir, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { autoReject } from "./acp.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
-import { ACP_PROVIDER_ID, createAcpProvider, type PermissionPolicy } from "./provider.ts";
+import { ACP_PROVIDER_ID, createAcpProvider } from "./provider.ts";
+import type { PermissionPolicy } from "./provider.ts";
 
 type PermissionUi = Pick<ExtensionUIContext, "select">;
 
@@ -20,7 +22,9 @@ type PermissionUi = Pick<ExtensionUIContext, "select">;
 function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPolicy {
 	return async (request, { agent, signal }) => {
 		const ui = getUi();
-		if (!ui) return autoReject(request);
+		if (!ui) {
+			return autoReject(request);
+		}
 		const chosen = await ui.select(
 			`${agent.name} permission: ${request.title}`,
 			request.options.map((option) => option.name),
@@ -40,12 +44,14 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const handle = createAcpProvider({
 		config,
 		log,
-		...(config.autoApproveTools ? {} : { permissionPolicy: interactivePolicy(() => ui) }),
+		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
 	});
 	pi.registerProvider(handle.provider);
-	if (config.nativeTools) pi.registerTool(createAcpToolDefinition(handle.awaitTool));
+	if (config.nativeTools) {
+		pi.registerTool(createAcpToolDefinition(handle.awaitTool));
+	}
 
 	// `/<agent id> <command>` runs a slash command the agent advertised
 	// (e.g. Copilot's `/context`) by sending it to the agent as the prompt.

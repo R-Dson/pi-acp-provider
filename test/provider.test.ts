@@ -1,80 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { fileURLToPath } from "node:url";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import type {
-	AssistantMessage,
-	AssistantMessageEvent,
-	AssistantMessageEventStream,
-	Message,
-	Model,
-	Api,
-} from "@earendil-works/pi-ai";
-import { createAcpProvider, type AcpProviderOptions, type AcpProviderHandle } from "../src/provider.ts";
-import { AGENT_PRESETS, type AcpAgentConfig } from "../src/config.ts";
-import { toToolResult, type AcpToolDetails } from "../src/native-tools.ts";
+import type { Api, AssistantMessageEvent, Message, Model } from "@earendil-works/pi-ai";
+import type { AcpProviderHandle } from "../src/provider.ts";
+import { AGENT_PRESETS } from "../src/config.ts";
+import type { AcpAgentConfig } from "../src/config.ts";
+import { toToolResult } from "../src/native-tools.ts";
+import type { AcpToolDetails } from "../src/native-tools.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel, messageText } from "./helpers.ts";
 
-const fakePath = fileURLToPath(new URL("./fake-agent.mjs", import.meta.url));
-
-function fakeAgent(overrides: Partial<AcpAgentConfig> = {}): AcpAgentConfig {
-	return {
-		id: "fake",
-		name: "Fake agent",
-		command: process.execPath,
-		args: [fakePath],
-		env: {},
-		authMethod: undefined,
-		piTools: "off",
-		mcpTransport: "stdio",
-		systemPrompt: "prompt",
-		sessionMeta: undefined,
-		ownToolsOffMeta: undefined,
-		...overrides,
-	};
-}
-
-const handles: AcpProviderHandle[] = [];
-test.afterEach(() => {
-	for (const handle of handles.splice(0)) handle.dispose();
-});
-
-function makeProvider(
-	agents: AcpAgentConfig[] = [fakeAgent()],
-	extra: Omit<AcpProviderOptions, "config"> = {},
-): AcpProviderHandle {
-	const handle = createAcpProvider({ config: { agents, autoApproveTools: true, handshakeTimeoutMs: 8000, debug: false, nativeTools: false }, ...extra });
-	handles.push(handle);
-	return handle;
-}
-
-function firstModel(handle: AcpProviderHandle): Model<Api> {
-	const model = handle.provider.getModels()[0];
-	assert.ok(model);
-	return model;
-}
+const makeProvider = createProviderFactory(false);
 
 function userContext(text: string) {
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
 	return normalizeContext({ messages });
-}
-
-async function collect(stream: AssistantMessageEventStream): Promise<AssistantMessageEvent[]> {
-	const events: AssistantMessageEvent[] = [];
-	for await (const event of stream) events.push(event);
-	return events;
 }
 
 async function lastEvent(handle: AcpProviderHandle, text: string, model = firstModel(handle)) {
 	return (await collect(handle.provider.streamSimple(model, userContext(text), {}))).at(-1);
 }
 
-function messageText(message: AssistantMessage): string {
-	return message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
-}
-
-test("each configured agent is a model of the acp provider", () => {
+void test("each configured agent is a model of the acp provider", () => {
 	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 	assert.equal(handle.provider.id, "acp");
 	assert.deepEqual(
@@ -86,7 +34,7 @@ test("each configured agent is a model of the acp provider", () => {
 	);
 });
 
-test("happy path: ordered events, balanced blocks, zero usage", async () => {
+void test("happy path: ordered events, balanced blocks, zero usage", async () => {
 	const handle = makeProvider();
 	const events = await collect(handle.provider.streamSimple(firstModel(handle), userContext("hello there"), {}));
 	const types = events.map((event) => event.type);
@@ -102,7 +50,9 @@ test("happy path: ordered events, balanced blocks, zero usage", async () => {
 	}
 	const last = events.at(-1);
 	assert.equal(last?.type, "done");
-	if (last?.type !== "done") return;
+	if (last?.type !== "done") {
+		return;
+	}
 	assert.equal(last.message.stopReason, "stop");
 	assert.equal(last.message.usage.totalTokens, 0);
 	assert.ok(last.message.content.some((block) => block.type === "thinking" && block.thinking.includes("Considering")));
@@ -113,7 +63,7 @@ test("happy path: ordered events, balanced blocks, zero usage", async () => {
 	assert.match(text, /Hello world #\d+/);
 });
 
-test("context size comes from usage_update, not the turn's summed usage", async () => {
+void test("context size comes from usage_update, not the turn's summed usage", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "USAGE please");
 	assert.ok(last?.type === "done");
@@ -127,29 +77,29 @@ for (const [label, options] of [
 	["a live turn", {}],
 	["an isolated request", { cacheRetention: "none" }],
 ] as const) {
-	test(`a long tool loop's summed usage is not a context overflow (${label})`, async () => {
+	void test(`a long tool loop's summed usage is not a context overflow (${label})`, async () => {
 		const handle = makeProvider();
 		const model = firstModel(handle);
 		const events = await collect(handle.provider.streamSimple(model, userContext("LONGLOOP please"), options));
 		const last = events.at(-1);
 		assert.ok(last?.type === "done");
 		const { usage } = last.message;
-		assert.equal(usage.totalTokens, 100000);
+		assert.equal(usage.totalTokens, 100_000);
 		assert.equal(usage.output, 9000);
-		assert.ok(usage.input + usage.cacheRead + usage.cacheWrite <= 100000);
+		assert.ok(usage.input + usage.cacheRead + usage.cacheWrite <= 100_000);
 		assert.ok(usage.input + usage.cacheRead <= model.contextWindow);
 		assert.equal(isContextOverflow(last.message, model.contextWindow), false);
 	});
 }
 
-async function refreshOffline(handle: AcpProviderHandle, stored?: Model<Api>[]): Promise<Model<Api>[]> {
-	let published: Model<Api>[] = [];
+async function refreshOffline(handle: AcpProviderHandle, stored?: Array<Model<Api>>): Promise<Array<Model<Api>>> {
+	let published: Array<Model<Api>> = [];
 	await handle.provider.refreshModels?.({
 		allowNetwork: false,
 		signal: new AbortController().signal,
-		...(stored ? { stored: { models: stored, checkedAt: 0 } } : {}),
+		...(stored && { stored: { models: stored, checkedAt: 0 } }),
 		publish: async ({ persist, update }) => {
-			published = (persist?.models ?? []) as Model<Api>[];
+			published = (persist?.models ?? []) as Array<Model<Api>>;
 			update?.();
 			return true;
 		},
@@ -161,7 +111,7 @@ for (const [label, options] of [
 	["a live turn", {}],
 	["an isolated request", { cacheRetention: "none" }],
 ] as const) {
-	test(`the refreshed catalogue takes the window the agent reported (${label})`, async () => {
+	void test(`the refreshed catalogue takes the window the agent reported (${label})`, async () => {
 		const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 		const model = firstModel(handle);
 		assert.equal(model.contextWindow, 128_000);
@@ -173,7 +123,7 @@ for (const [label, options] of [
 	});
 }
 
-test("a window reported for one of the agent's models applies to that model only", async () => {
+void test("a window reported for one of the agent's models applies to that model only", async () => {
 	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config" } })]);
 	await handle.provider.refreshModels?.({ allowNetwork: true, signal: new AbortController().signal, publish: async ({ update }) => (update?.(), true) });
 	const smart = handle.provider.getModels().find((entry) => entry.id === "fake/smart");
@@ -186,7 +136,7 @@ test("a window reported for one of the agent's models applies to that model only
 	);
 });
 
-test("a persisted reported window survives rediscovery", async () => {
+void test("a persisted reported window survives rediscovery", async () => {
 	const handle = makeProvider();
 	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: 200_000 }));
 	await handle.provider.refreshModels?.({
@@ -199,16 +149,16 @@ test("a persisted reported window survives rediscovery", async () => {
 });
 
 for (const size of ["1e999", "0", "-5", "12.5", '"200000"', "null"]) {
-	test(`a reported size of ${size} keeps the configured window`, async () => {
+	void test(`a reported size of ${size} keeps the configured window`, async () => {
 		const handle = makeProvider([fakeAgent({ env: { FAKE_USAGE_SIZE: size } })]);
 		assert.ok((await lastEvent(handle, "USAGE please"))?.type === "done");
 		const published = await refreshOffline(handle);
 		assert.deepEqual(published.map((entry) => [entry.id, entry.contextWindow]), [["fake", 128_000]]);
-		assert.equal(JSON.parse(JSON.stringify(published))[0].contextWindow, 128_000);
+		assert.equal(structuredClone(published)[0]?.contextWindow, 128_000);
 	});
 }
 
-test("a persisted window that is not a positive integer is not restored", async () => {
+void test("a persisted window that is not a positive integer is not restored", async () => {
 	const handle = makeProvider();
 	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: null as unknown as number }));
 	const published = await refreshOffline(handle, stored);
@@ -219,10 +169,10 @@ async function isolatedSessionParams(agent: AcpAgentConfig) {
 	const handle = makeProvider([agent]);
 	const last = (await collect(handle.provider.streamSimple(firstModel(handle), userContext("SESSIONINFO"), { cacheRetention: "none" }))).at(-1);
 	assert.ok(last?.type === "done");
-	return JSON.parse(messageText(last.message)) as { mcpServers: unknown[]; _meta?: unknown };
+	return JSON.parse(messageText(last.message)) as { mcpServers: Array<unknown>; _meta?: unknown };
 }
 
-test("an isolated request runs with the agent's own tools off when its preset can turn them off", async () => {
+void test("an isolated request runs with the agent's own tools off when its preset can turn them off", async () => {
 	const claude = AGENT_PRESETS["claude-agent-acp"];
 	assert.ok(claude?.ownToolsOffMeta && claude.sessionMeta);
 	const params = await isolatedSessionParams(
@@ -234,7 +184,7 @@ test("an isolated request runs with the agent's own tools off when its preset ca
 	});
 });
 
-test("an isolated request keeps the session params of an agent without a tools switch", async () => {
+void test("an isolated request keeps the session params of an agent without a tools switch", async () => {
 	const codex = AGENT_PRESETS["codex-acp"];
 	assert.ok(codex && codex.ownToolsOffMeta === undefined);
 	const params = await isolatedSessionParams(
@@ -244,16 +194,16 @@ test("an isolated request keeps the session params of an agent without a tools s
 	assert.equal(params._meta, undefined);
 });
 
-test("without usage_update the turn's summed usage is reported unchanged", async () => {
+void test("without usage_update the turn's summed usage is reported unchanged", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "LONGLOOP NOUPDATE please");
 	assert.ok(last?.type === "done");
 	const { usage } = last.message;
-	assert.deepEqual([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [2000, 9000, 4869752, 120000]);
-	assert.equal(usage.totalTokens, 5000752);
+	assert.deepEqual([usage.input, usage.output, usage.cacheRead, usage.cacheWrite], [2000, 9000, 4_869_752, 120_000]);
+	assert.equal(usage.totalTokens, 5_000_752);
 });
 
-test("agents run as separate processes with separate sessions", async () => {
+void test("agents run as separate processes with separate sessions", async () => {
 	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 	const [fake, other] = handle.provider.getModels();
 	assert.ok(fake && other);
@@ -275,10 +225,12 @@ async function overlapping(
 	let started: () => void = () => {};
 	const underWay = new Promise<void>((resolve) => (started = resolve));
 	const slow = (async () => {
-		const events: AssistantMessageEvent[] = [];
+		const events: Array<AssistantMessageEvent> = [];
 		for await (const event of handle.provider.streamSimple(first.model, userContext("SLOW one"), first.sessionId ? { sessionId: first.sessionId } : {})) {
 			events.push(event);
-			if (event.type === "thinking_delta") started();
+			if (event.type === "thinking_delta") {
+				started();
+			}
 		}
 		started();
 		return events.at(-1);
@@ -289,11 +241,11 @@ async function overlapping(
 }
 
 for (const sessionId of [undefined, "conv"]) {
-	test(`concurrent streams on two agents both complete with their own output (${sessionId ? "same session id" : "no session id"})`, async () => {
+	void test(`concurrent streams on two agents both complete with their own output (${sessionId ? "same session id" : "no session id"})`, async () => {
 		const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 		const [fake, other] = handle.provider.getModels();
 		assert.ok(fake && other);
-		const { slow, echo } = await overlapping(handle, { model: fake, ...(sessionId ? { sessionId } : {}) }, { model: other, ...(sessionId ? { sessionId } : {}) });
+		const { slow, echo } = await overlapping(handle, { model: fake, ...(sessionId && { sessionId }) }, { model: other, ...(sessionId && { sessionId }) });
 		assert.ok(slow?.type === "done", `the first stream ends with ${slow?.type}`);
 		assert.match(messageText(slow.message), /Hello world #0/);
 		assert.doesNotMatch(messageText(slow.message), /ECHO/);
@@ -302,7 +254,7 @@ for (const sessionId of [undefined, "conv"]) {
 	});
 }
 
-test("a request replacing one paused in onPayload owns the turn, and the paused one ends aborted while its hook still waits", async () => {
+void test("a request replacing one paused in onPayload owns the turn, and the paused one ends aborted while its hook still waits", async () => {
 	const handle = makeProvider();
 	const model = firstModel(handle);
 	let release: () => void = () => {};
@@ -323,10 +275,12 @@ test("a request replacing one paused in onPayload owns the turn, and the paused 
 	let started: () => void = () => {};
 	const underWay = new Promise<void>((resolve) => (started = resolve));
 	const second = (async () => {
-		const events: AssistantMessageEvent[] = [];
+		const events: Array<AssistantMessageEvent> = [];
 		for await (const event of handle.provider.streamSimple(model, userContext("SLOW second"), { sessionId: "conv" })) {
 			events.push(event);
-			if (event.type === "thinking_delta") started();
+			if (event.type === "thinking_delta") {
+				started();
+			}
 		}
 		started();
 		return events.at(-1);
@@ -342,7 +296,7 @@ test("a request replacing one paused in onPayload owns the turn, and the paused 
 	assert.match(messageText(secondLast.message), /Hello world #0/);
 });
 
-test("concurrent streams on two conversations of one agent run in separate sessions", async () => {
+void test("concurrent streams on two conversations of one agent run in separate sessions", async () => {
 	const handle = makeProvider();
 	const model = firstModel(handle);
 	const { slow, echo } = await overlapping(handle, { model, sessionId: "conv-a" }, { model, sessionId: "conv-b" });
@@ -359,11 +313,11 @@ test("concurrent streams on two conversations of one agent run in separate sessi
 	assert.notEqual(slowSession, echoSession, "each conversation keeps its own ACP session");
 });
 
-test("each agent's session gets Pi's instructions even when session ids collide", async () => {
+void test("each agent's session gets Pi's instructions even when session ids collide", async () => {
 	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 	const [fake, other] = handle.provider.getModels();
 	assert.ok(fake && other);
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO hi" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "ECHO hi" }], timestamp: Date.now() }];
 	const context = normalizeContext({ systemPrompt: "Be brief.", messages });
 	for (const model of [fake, other]) {
 		const last = (await collect(handle.provider.streamSimple(model, context, {}))).at(-1);
@@ -372,14 +326,14 @@ test("each agent's session gets Pi's instructions even when session ids collide"
 	}
 });
 
-test("a tool call reported already completed renders its result", async () => {
+void test("a tool call reported already completed renders its result", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "ONESHOT go");
 	assert.ok(last?.type === "done");
 	assert.match(messageText(last.message), /⚙️ Executing \[read notes\]\.\.\.\n✓ read notes: 2 notes\n/);
 });
 
-test("agentFor resolves bare and agent/model ids to their agent", () => {
+void test("agentFor resolves bare and agent/model ids to their agent", () => {
 	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent" })]);
 	assert.equal(handle.agentFor("fake"), "fake");
 	assert.equal(handle.agentFor("other/smart"), "other");
@@ -387,34 +341,40 @@ test("agentFor resolves bare and agent/model ids to their agent", () => {
 	assert.equal(handle.agentFor("fakeish"), undefined);
 });
 
-test("a model id without a configured agent fails cleanly", async () => {
+void test("a model id without a configured agent fails cleanly", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: "ghost" });
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.match(last.error.errorMessage ?? "", /Unknown ACP agent 'ghost'/);
 });
 
-test("abort mid-stream finalizes as aborted and the session survives", async () => {
+void test("abort mid-stream finalizes as aborted and the session survives", async () => {
 	const handle = makeProvider();
 	const model = firstModel(handle);
 	const controller = new AbortController();
-	const events: AssistantMessageEvent[] = [];
+	const events: Array<AssistantMessageEvent> = [];
 	for await (const event of handle.provider.streamSimple(model, userContext("SLOW abort me"), { signal: controller.signal })) {
 		events.push(event);
-		if (event.type === "thinking_delta") controller.abort();
+		if (event.type === "thinking_delta") {
+			controller.abort();
+		}
 	}
 	const last = events.at(-1);
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.equal(last.reason, "aborted");
 	assert.equal(last.error.stopReason, "aborted");
 	assert.equal((await lastEvent(handle, "still here"))?.type, "done");
 });
 
-test("after a reset, a restarted agent's session that reuses an old id gets the instructions and history again", async () => {
+void test("after a reset, a restarted agent's session that reuses an old id gets the instructions and history again", async () => {
 	const handle = makeProvider();
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "ECHO one" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "ECHO one" }], timestamp: Date.now() }];
 	const run = async () =>
 		(await collect(handle.provider.streamSimple(firstModel(handle), normalizeContext({ systemPrompt: "SYSTEM-RULES", messages }), {}))).at(-1);
 	const first = await run();
@@ -429,64 +389,74 @@ test("after a reset, a restarted agent's session that reuses an old id gets the 
 	assert.match(messageText(second.message), /^ECHO\[sess-1\]<<<<system-instructions>[\s\S]*SYSTEM-RULES[\s\S]*<conversation-history>[\s\S]*ECHO one[\s\S]*ECHO two>>>$/);
 });
 
-test("process crash surfaces as an error and the next prompt recovers", async () => {
+void test("process crash surfaces as an error and the next prompt recovers", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "CRASH out");
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.match(last.error.errorMessage ?? "", /Fake agent exited unexpectedly/);
 	assert.equal((await lastEvent(handle, "after crash"))?.type, "done");
 });
 
-test("auth_required lists the agent's advertised auth methods", async () => {
+void test("auth_required lists the agent's advertised auth methods", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "AUTH please");
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.match(last.error.errorMessage ?? "", /Fake agent requires authentication/);
 	assert.match(last.error.errorMessage ?? "", /'fake-login' \(Fake login: Pretend to sign in\)/);
 });
 
-test("a configured auth method signs in before the session is created", async () => {
+void test("a configured auth method signs in before the session is created", async () => {
 	const handle = makeProvider([fakeAgent({ env: { FAKE_AUTH: "1" }, authMethod: "fake-login" })]);
 	assert.equal((await lastEvent(handle, "hello"))?.type, "done");
 });
 
-test("RPC errors surface as stream errors", async () => {
+void test("RPC errors surface as stream errors", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "RPCERROR go");
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.match(last.error.errorMessage ?? "", /fake rpc failure/);
 });
 
-test("a context without a user message fails before start", async () => {
+void test("a context without a user message fails before start", async () => {
 	const handle = makeProvider();
 	const events = await collect(handle.provider.streamSimple(firstModel(handle), normalizeContext({ messages: [] }), {}));
 	assert.equal(events.length, 1);
 	assert.equal(events[0]?.type, "error");
 });
 
-test("max_tokens maps to the length stop reason", async () => {
+void test("max_tokens maps to the length stop reason", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "MAXTOKENS hit");
 	assert.equal(last?.type, "done");
-	if (last?.type !== "done") return;
+	if (last?.type !== "done") {
+		return;
+	}
 	assert.equal(last.reason, "length");
 });
 
-test("refusal stop reason surfaces as an error", async () => {
+void test("refusal stop reason surfaces as an error", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "REFUSAL please");
 	assert.equal(last?.type, "error");
-	if (last?.type !== "error") return;
+	if (last?.type !== "error") {
+		return;
+	}
 	assert.match(last.error.errorMessage ?? "", /Fake agent refused/);
 });
 
-test("instrumentation hooks are honored", async () => {
+void test("instrumentation hooks are honored", async () => {
 	const handle = makeProvider();
-	const payloads: unknown[] = [];
-	const raws: unknown[] = [];
+	const payloads: Array<unknown> = [];
+	const raws: Array<unknown> = [];
 	const events = await collect(
 		handle.provider.streamSimple(firstModel(handle), userContext("hook me"), {
 			onPayload: (payload) => {
@@ -504,8 +474,8 @@ test("instrumentation hooks are honored", async () => {
 	assert.ok(raws.length >= 3);
 });
 
-test("a rejecting permission policy reaches the agent", async () => {
-	const seen: string[] = [];
+void test("a rejecting permission policy reaches the agent", async () => {
+	const seen: Array<string> = [];
 	const handle = makeProvider([fakeAgent()], {
 		permissionPolicy: async (request, { agent }) => {
 			seen.push(`${agent.id}:${request.title}`);
@@ -514,7 +484,9 @@ test("a rejecting permission policy reaches the agent", async () => {
 	});
 	const last = await lastEvent(handle, "PERMISSION ask");
 	assert.equal(last?.type, "done");
-	if (last?.type !== "done") return;
+	if (last?.type !== "done") {
+		return;
+	}
 	assert.match(messageText(last.message), /\[approved=deny\]/);
 	assert.deepEqual(seen, ["fake:rm -rf build"]);
 });
@@ -523,10 +495,10 @@ for (const [label, env, expected] of [
 	["rejected", {}, /\[approved=deny\]/],
 	["cancelled when it offers no reject option", { FAKE_PERMISSION_NO_REJECT: "1" }, /\[approved=cancelled\]/],
 ] as const) {
-	test(`a permission request from an isolated request of an agent without a tools switch is ${label}, without the policy`, async () => {
+	void test(`a permission request from an isolated request of an agent without a tools switch is ${label}, without the policy`, async () => {
 		const codex = AGENT_PRESETS["codex-acp"];
 		assert.ok(codex && codex.ownToolsOffMeta === undefined);
-		const seen: string[] = [];
+		const seen: Array<string> = [];
 		const handle = makeProvider([fakeAgent({ piTools: codex.piTools ?? "both", ownToolsOffMeta: undefined, env })], {
 			permissionPolicy: async (request) => {
 				seen.push(request.title);
@@ -546,7 +518,7 @@ for (const [label, env, expected] of [
 	});
 }
 
-test("aborting while a permission prompt is open answers it as cancelled", async () => {
+void test("aborting while a permission prompt is open answers it as cancelled", async () => {
 	const controller = new AbortController();
 	let policySignal: AbortSignal | undefined;
 	const handle = makeProvider([fakeAgent()], {
@@ -571,13 +543,13 @@ function modelsAgent(mode: "config" | "legacy"): AcpAgentConfig {
 	return fakeAgent({ env: { FAKE_MODELS: mode } });
 }
 
-function storeContext(stored?: { models: readonly unknown[] }) {
-	let published: { models: readonly unknown[] } | undefined;
+function storeContext(stored?: { models: ReadonlyArray<unknown> }) {
+	let published: { models: ReadonlyArray<unknown> } | undefined;
 	const context = {
 		allowNetwork: true,
 		signal: new AbortController().signal,
-		...(stored ? { stored } : {}),
-		publish: async (publication: { persist?: { models: readonly unknown[] } | null; update?: () => void }) => {
+		...(stored && { stored }),
+		publish: async (publication: { persist?: { models: ReadonlyArray<unknown> } | null; update?: () => void }) => {
 			published = publication.persist ?? undefined;
 			publication.update?.();
 			return true;
@@ -586,7 +558,7 @@ function storeContext(stored?: { models: readonly unknown[] }) {
 	return { context: context as never, persisted: () => published };
 }
 
-test("discovery lists the agent's models, grouped options flattened", async () => {
+void test("discovery lists the agent's models, grouped options flattened", async () => {
 	const handle = makeProvider([modelsAgent("config")]);
 	const { context, persisted } = storeContext();
 	await handle.provider.refreshModels?.(context);
@@ -612,12 +584,12 @@ test("discovery lists the agent's models, grouped options flattened", async () =
 	assert.equal(persisted()?.models.length, 3);
 });
 
-test("picking a discovered model and thinking level switches the session", async () => {
+void test("picking a discovered model and thinking level switches the session", async () => {
 	const handle = makeProvider([modelsAgent("config")]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((model) => model.id === "fake/smart");
 	assert.ok(smart);
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
 	const first = await collect(handle.provider.streamSimple(smart, normalizeContext({ messages }), { reasoning: "high" }));
 	const done = first.at(-1);
 	assert.ok(done?.type === "done");
@@ -629,19 +601,19 @@ test("picking a discovered model and thinking level switches the session", async
 	assert.match(messageText(back.message), /\[model=fast thought=none\]/);
 });
 
-test("a reasoning option in the \"thinking\" category (Mistral Vibe) gives thinking levels", async () => {
+void test("a reasoning option in the \"thinking\" category (Mistral Vibe) gives thinking levels", async () => {
 	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_THOUGHT_CATEGORY: "thinking" } })]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((model) => model.id === "fake/smart");
 	assert.ok(smart?.reasoning);
 	assert.equal(smart.thinkingLevelMap?.high, "high");
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
 	const done = (await collect(handle.provider.streamSimple(smart, normalizeContext({ messages }), { reasoning: "high" }))).at(-1);
 	assert.ok(done?.type === "done");
 	assert.match(messageText(done.message), /\[model=smart thought=high\]/);
 });
 
-test("each agent's bare model keeps its own session default, even when session ids collide", async () => {
+void test("each agent's bare model keeps its own session default, even when session ids collide", async () => {
 	const handle = makeProvider([
 		fakeAgent({ env: { FAKE_MODELS: "config", FAKE_DEFAULT_MODEL: "smart" } }),
 		fakeAgent({ id: "other", name: "Other agent", env: { FAKE_MODELS: "config" } }),
@@ -656,7 +628,7 @@ test("each agent's bare model keeps its own session default, even when session i
 	assert.match(messageText(second.message), /\[model=fast /);
 });
 
-test("legacy models API is discovered and switched with session/set_model", async () => {
+void test("legacy models API is discovered and switched with session/set_model", async () => {
 	const handle = makeProvider([modelsAgent("legacy")]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const ids = handle.provider.getModels().map((model) => model.id);
@@ -668,14 +640,14 @@ test("legacy models API is discovered and switched with session/set_model", asyn
 	assert.match(messageText(last.message), /\[model=smart/);
 });
 
-test("a model the agent does not offer fails with the available list", async () => {
+void test("a model the agent does not offer fails with the available list", async () => {
 	const handle = makeProvider([modelsAgent("config")]);
 	const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/ghost" });
 	assert.ok(last?.type === "error");
 	assert.match(last.error.errorMessage ?? "", /does not offer model 'ghost'. Available: fast, smart/);
 });
 
-test("stored models are restored without spawning when network is not allowed", async () => {
+void test("stored models are restored without spawning when network is not allowed", async () => {
 	const discovered = makeProvider([modelsAgent("config")]);
 	const first = storeContext();
 	await discovered.provider.refreshModels?.(first.context);
@@ -692,13 +664,13 @@ test("stored models are restored without spawning when network is not allowed", 
 	assert.equal(offline.provider.getModels()[1]?.thinkingLevelMap?.high, "high");
 });
 
-test("agents without model support list only their default model after discovery", async () => {
+void test("agents without model support list only their default model after discovery", async () => {
 	const handle = makeProvider();
 	await handle.provider.refreshModels?.(storeContext().context);
 	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake"]);
 });
 
-test("an agent slash command sent as the prompt returns the agent's output", async () => {
+void test("an agent slash command sent as the prompt returns the agent's output", async () => {
 	const handle = makeProvider();
 	const last = await lastEvent(handle, "/context");
 	assert.ok(last?.type === "done");
@@ -709,17 +681,21 @@ test("an agent slash command sent as the prompt returns the agent's output", asy
 /** Plays Pi's agent loop: answers each mirrored tool call and calls the provider again until the turn ends. */
 async function nativeTurn(handle: AcpProviderHandle, text: string) {
 	const model = firstModel(handle);
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
-	const finals: AssistantMessageEvent[] = [];
-	const results: { args: unknown; details: AcpToolDetails; isError: boolean }[] = [];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+	const finals: Array<AssistantMessageEvent> = [];
+	const results: Array<{ args: unknown; details: AcpToolDetails; isError: boolean }> = [];
 	for (let step = 0; step < 10; step++) {
 		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), {}))).at(-1);
 		assert.ok(last);
 		finals.push(last);
-		if (last.type !== "done" || last.reason !== "toolUse") return { finals, results };
+		if (last.type !== "done" || last.reason !== "toolUse") {
+			return { finals, results };
+		}
 		messages.push(last.message);
 		for (const block of last.message.content) {
-			if (block.type !== "toolCall") continue;
+			if (block.type !== "toolCall") {
+				continue;
+			}
 			const result = toToolResult(await handle.awaitTool(block.id, undefined, () => {}));
 			results.push({ args: block.arguments, details: result.details, isError: result.isError === true });
 			messages.push({
@@ -730,13 +706,13 @@ async function nativeTurn(handle: AcpProviderHandle, text: string) {
 				details: result.details,
 				isError: result.isError === true,
 				timestamp: Date.now(),
-			} as Message);
+			});
 		}
 	}
 	assert.fail("the turn did not end");
 }
 
-test("native tools: a tool call ends the message and the turn continues after its result", async () => {
+void test("native tools: a tool call ends the message and the turn continues after its result", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "hello");
 	assert.deepEqual(
@@ -758,7 +734,7 @@ test("native tools: a tool call ends the message and the turn continues after it
 	assert.match(messageText(last.message), /^Hello world #\d+$/);
 });
 
-test("native tools: each new tool call gets its own message", async () => {
+void test("native tools: each new tool call gets its own message", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "ONESHOT go");
 	assert.deepEqual(
@@ -771,7 +747,7 @@ test("native tools: each new tool call gets its own message", async () => {
 	);
 });
 
-test("native tools: an edit returns a display diff", async () => {
+void test("native tools: an edit returns a display diff", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { results } = await nativeTurn(handle, "DIFF go");
 	const edit = results[0];
@@ -782,7 +758,7 @@ test("native tools: an edit returns a display diff", async () => {
 	assert.match(edit.details.diffs[0]?.diff ?? "", /\+.*TWO/);
 });
 
-test("native tools: aborting while Pi waits on a mirrored call aborts the turn", async () => {
+void test("native tools: aborting while Pi waits on a mirrored call aborts the turn", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const model = firstModel(handle);
 	const first = (await collect(handle.provider.streamSimple(model, userContext("SLOW go"), {}))).at(-1);
@@ -796,7 +772,7 @@ test("native tools: aborting while Pi waits on a mirrored call aborts the turn",
 	assert.equal((await nativeTurn(handle, "after tool abort")).finals.at(-1)?.type, "done");
 });
 
-test("native tools: multiple sequential tool calls in one ACP turn", async () => {
+void test("native tools: multiple sequential tool calls in one ACP turn", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "MULTITOOL go");
 	assert.deepEqual(
@@ -816,7 +792,7 @@ test("native tools: multiple sequential tool calls in one ACP turn", async () =>
 	assert.equal(messageText(last.message), "All three complete.");
 });
 
-test("native tools: multiple tool calls with overlapping execution", async () => {
+void test("native tools: multiple tool calls with overlapping execution", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "OVERLAPTOOLS go");
 	assert.deepEqual(
@@ -835,7 +811,7 @@ test("native tools: multiple tool calls with overlapping execution", async () =>
 	assert.equal(messageText(last.message), "Overlapped complete.");
 });
 
-test("native tools: cancellation while waiting for a permission response", async () => {
+void test("native tools: cancellation while waiting for a permission response", async () => {
 	const controller = new AbortController();
 	let policySignal: AbortSignal | undefined;
 	const handle = makeProvider([fakeAgent()], {
@@ -853,13 +829,15 @@ test("native tools: cancellation while waiting for a permission response", async
 	);
 	const last = events.at(-1);
 	assert.equal(last?.type, "error");
-	if (last?.type === "error") assert.equal(last.reason, "aborted");
+	if (last?.type === "error") {
+		assert.equal(last.reason, "aborted");
+	}
 	assert.ok(policySignal?.aborted);
 	const next = await nativeTurn(handle, "after permission abort");
 	assert.equal(next.finals.at(-1)?.type, "done");
 });
 
-test("native tools: ACP completion while a mirror tool is still waiting", async () => {
+void test("native tools: ACP completion while a mirror tool is still waiting", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "UNFINALIZED SLOW go");
 	assert.deepEqual(
@@ -873,7 +851,7 @@ test("native tools: ACP completion while a mirror tool is still waiting", async 
 	assert.equal(messageText(last.message), "Done anyway.");
 });
 
-test("native tools: a new user prompt waits for a settling previous turn", async () => {
+void test("native tools: a new user prompt waits for a settling previous turn", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const model = firstModel(handle);
 	const first = (await collect(handle.provider.streamSimple(model, userContext("SLOW first"), {}))).at(-1);
@@ -885,19 +863,21 @@ test("native tools: a new user prompt waits for a settling previous turn", async
 	assert.match(messageText(last.message), /Hello world #\d+/);
 });
 
-test("native tools: agent failure between tool calls surfaces cleanly and next turn recovers", async () => {
+void test("native tools: agent failure between tool calls surfaces cleanly and next turn recovers", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { finals, results } = await nativeTurn(handle, "FAILBETWEEN SLOW go");
 	assert.equal(results.length, 1);
 	assert.equal(results[0]?.details.output, "ok before failure");
 	const last = finals.at(-1);
 	assert.equal(last?.type, "error");
-	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /failed between tools/);
+	if (last?.type === "error") {
+		assert.match(last.error.errorMessage ?? "", /failed between tools/);
+	}
 	const recovered = await nativeTurn(handle, "after fail between");
 	assert.equal(recovered.finals.at(-1)?.type, "done");
 });
 
-test("native tools: switching agents while a previous turn is still active keeps both turns isolated", async () => {
+void test("native tools: switching agents while a previous turn is still active keeps both turns isolated", async () => {
 	const handle = makeProvider(
 		[fakeAgent({ id: "alpha", name: "Alpha" }), fakeAgent({ id: "beta", name: "Beta" })],
 		{ nativeTools: () => true },
@@ -905,14 +885,14 @@ test("native tools: switching agents while a previous turn is still active keeps
 	const [alpha, beta] = handle.provider.getModels();
 	assert.ok(alpha && beta);
 
-	const alphaMessages: Message[] = [{ role: "user", content: [{ type: "text", text: "SLOW alpha" }], timestamp: Date.now() }];
+	const alphaMessages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "SLOW alpha" }], timestamp: Date.now() }];
 	const alphaFirst = (await collect(handle.provider.streamSimple(alpha, normalizeContext({ messages: alphaMessages }), {}))).at(-1);
 	assert.ok(alphaFirst?.type === "done" && alphaFirst.reason === "toolUse");
 	const alphaCall = alphaFirst.message.content.at(-1);
 	assert.ok(alphaCall?.type === "toolCall");
 
 	// While alpha's mirror tool is pending, run a full native turn on beta.
-	const betaMessages: Message[] = [{ role: "user", content: [{ type: "text", text: "beta turn" }], timestamp: Date.now() }];
+	const betaMessages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "beta turn" }], timestamp: Date.now() }];
 	const betaFirst = (await collect(handle.provider.streamSimple(beta, normalizeContext({ messages: betaMessages }), {}))).at(-1);
 	assert.ok(betaFirst?.type === "done" && betaFirst.reason === "toolUse");
 	const betaCall = betaFirst.message.content.at(-1);
@@ -927,7 +907,7 @@ test("native tools: switching agents while a previous turn is still active keeps
 		details: betaResult.details,
 		isError: false,
 		timestamp: Date.now(),
-	} as Message);
+	});
 	const betaEnd = (await collect(handle.provider.streamSimple(beta, normalizeContext({ messages: betaMessages }), {}))).at(-1);
 	assert.ok(betaEnd?.type === "done" && betaEnd.reason === "stop");
 
@@ -943,12 +923,12 @@ test("native tools: switching agents while a previous turn is still active keeps
 		details: alphaResult.details,
 		isError: false,
 		timestamp: Date.now(),
-	} as Message);
+	});
 	const alphaEnd = (await collect(handle.provider.streamSimple(alpha, normalizeContext({ messages: alphaMessages }), {}))).at(-1);
 	assert.ok(alphaEnd?.type === "done" && alphaEnd.reason === "stop");
 });
 
-test("native tools: buffered updates enrich tool metadata before mirroring", async () => {
+void test("native tools: buffered updates enrich tool metadata before mirroring", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const { results } = await nativeTurn(handle, "ENRICH SLOW go");
 	assert.equal(results.length, 2);
@@ -961,20 +941,25 @@ test("native tools: buffered updates enrich tool metadata before mirroring", asy
 	});
 });
 
-test("native tools: abort listeners are removed after each attachment ends", async () => {
+void test("native tools: abort listeners are removed after each attachment ends", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const model = firstModel(handle);
 	const controller = new AbortController();
 
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "MULTITOOL go" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "MULTITOOL go" }], timestamp: Date.now() }];
 	const abortListeners = (): number => getEventListeners(controller.signal, "abort").length;
 	for (let step = 0; step < 5; step++) {
 		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), { signal: controller.signal }))).at(-1);
 		assert.ok(last);
 		// While Pi runs a mirrored call the turn has no attached message, so one binding keeps it cancellable; it is replaced, never stacked.
-		if (last.type === "done" && last.reason === "toolUse") assert.equal(abortListeners(), 1, `expected one abort listener while step ${step} is mirrored`);
-		else assert.equal(abortListeners(), 0, `expected no abort listener once the turn ended at step ${step}`);
-		if (last.type !== "done" || last.reason !== "toolUse") break;
+		if (last.type === "done" && last.reason === "toolUse") {
+			assert.equal(abortListeners(), 1, `expected one abort listener while step ${step} is mirrored`);
+		} else {
+			assert.equal(abortListeners(), 0, `expected no abort listener once the turn ended at step ${step}`);
+		}
+		if (last.type !== "done" || last.reason !== "toolUse") {
+			break;
+		}
 		messages.push(last.message);
 		const call = last.message.content.at(-1);
 		assert.ok(call?.type === "toolCall");
@@ -987,16 +972,16 @@ test("native tools: abort listeners are removed after each attachment ends", asy
 			details: result.details,
 			isError: false,
 			timestamp: Date.now(),
-		} as Message);
+		});
 	}
 	assert.equal(abortListeners(), 0);
 });
 
-test("native tools: two conversations' mirrored calls get distinct ids and stay with their own turn", async () => {
+void test("native tools: two conversations' mirrored calls get distinct ids and stay with their own turn", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
 	const model = firstModel(handle);
 	const opening = async (text: string, sessionId: string) => {
-		const messages: Message[] = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+		const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
 		const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), { sessionId }))).at(-1);
 		assert.ok(last?.type === "done" && last.reason === "toolUse");
 		const call = last.message.content.at(-1);
@@ -1020,13 +1005,13 @@ test("native tools: two conversations' mirrored calls get distinct ids and stay 
 		details: result.details,
 		isError: false,
 		timestamp: Date.now(),
-	} as Message);
+	});
 	const last = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: a.messages }), { sessionId: "conv-a" }))).at(-1);
 	assert.ok(last?.type === "done", `conversation a ends with ${last?.type}`);
 	assert.match(messageText(last.message), /^Hello world #\d+$/);
 });
 
-test("a prompt prepared before the agent restarted is not sent into another conversation's new session of the same id", async () => {
+void test("a prompt prepared before the agent restarted is not sent into another conversation's new session of the same id", async () => {
 	const handle = makeProvider();
 	const model = firstModel(handle);
 	let release: () => void = () => {};
@@ -1058,13 +1043,13 @@ test("a prompt prepared before the agent restarted is not sent into another conv
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
 
-test("a replacement's model is applied after a superseded request's settings change lands", async () => {
+void test("a replacement's model is applied after a superseded request's settings change lands", async () => {
 	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300" } })]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((candidate) => candidate.id === "fake/smart");
 	assert.ok(smart);
 	const bare = firstModel(handle);
-	const messages: Message[] = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }];
 	const warm = (await collect(handle.provider.streamSimple(bare, normalizeContext({ messages }), { sessionId: "conv" }))).at(-1);
 	assert.ok(warm?.type === "done");
 	assert.match(messageText(warm.message), /\[model=fast /);
@@ -1086,9 +1071,9 @@ test("a replacement's model is applied after a superseded request's settings cha
 	assert.match(messageText(replacement.message), /\[model=fast /);
 });
 
-test("a hook that aborts its request and rejects ends the stream as aborted without an unhandled rejection", async () => {
+void test("a hook that aborts its request and rejects ends the stream as aborted without an unhandled rejection", async () => {
 	const handle = makeProvider();
-	const unhandled: unknown[] = [];
+	const unhandled: Array<unknown> = [];
 	const record = (reason: unknown): void => {
 		unhandled.push(reason);
 	};
@@ -1115,18 +1100,20 @@ test("a hook that aborts its request and rejects ends the stream as aborted with
 	}
 });
 
-test("maxLineBytes closes the connection on an oversized stdout line and recovers on the next turn", async () => {
+void test("maxLineBytes closes the connection on an oversized stdout line and recovers on the next turn", async () => {
 	const capped = makeProvider(undefined, { maxLineBytes: 2048 });
 	const over = await lastEvent(capped, "HUGELINE:4096");
 	assert.equal(over?.type, "error");
-	if (over?.type === "error") assert.match(over.error.errorMessage ?? "", /exceeding the 2048-byte limit/);
+	if (over?.type === "error") {
+		assert.match(over.error.errorMessage ?? "", /exceeding the 2048-byte limit/);
+	}
 	assert.equal((await lastEvent(capped, "HUGELINE:200"))?.type, "done");
 
 	const roomier = makeProvider(undefined, { maxLineBytes: 16_384 });
 	assert.equal((await lastEvent(roomier, "HUGELINE:4096"))?.type, "done");
 });
 
-test("unexpected throw inside runTurn ends the stream with an error instead of hanging", async () => {
+void test("unexpected throw inside runTurn ends the stream with an error instead of hanging", async () => {
 	const handle = makeProvider(undefined, {
 		nativeTools: () => {
 			throw new Error("unexpected bug");
@@ -1134,5 +1121,7 @@ test("unexpected throw inside runTurn ends the stream with an error instead of h
 	});
 	const last = await lastEvent(handle, "ECHO crash");
 	assert.equal(last?.type, "error");
-	if (last?.type === "error") assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
+	if (last?.type === "error") {
+		assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
+	}
 });

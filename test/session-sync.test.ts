@@ -3,22 +3,11 @@ import assert from "node:assert/strict";
 import type { AssistantMessage, Message, StopReason, UserMessage } from "@earendil-works/pi-ai";
 import { zeroUsage } from "../src/message-writer.ts";
 import { ACP_PROVIDER_ID } from "../src/models.ts";
-import {
-	LATE_STEER_NOTE,
-	PendingSteers,
-	buildPromptBlocks,
-	diverged,
-	keepConfirmed,
-	newSyncState,
-	noteStreamed,
-	partsIn,
-	type PromptBuild,
-	type PromptInput,
-	type SyncState,
-} from "../src/session-sync.ts";
+import { LATE_STEER_NOTE, PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, noteStreamed, partsIn } from "../src/session-sync.ts";
+import type { PromptBuild, PromptInput, SyncState } from "../src/session-sync.ts";
 import { messageKey } from "../src/transcript.ts";
 
-let clock = 1_000;
+let clock = 1000;
 const user = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
 const reply = (text: string, options: { provider?: string; stopReason?: StopReason } = {}): AssistantMessage => ({
 	role: "assistant",
@@ -33,7 +22,7 @@ const reply = (text: string, options: { provider?: string; stopReason?: StopReas
 
 const OWNER = "fake\u0000conversation";
 
-function build(state: SyncState, messages: readonly Message[], overrides: Partial<PromptInput> = {}): PromptBuild {
+function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild {
 	const steers = overrides.steers ?? new PendingSteers();
 	const result = buildPromptBlocks({
 		systemPromptMode: "prompt",
@@ -51,7 +40,7 @@ function build(state: SyncState, messages: readonly Message[], overrides: Partia
 	return result;
 }
 
-const texts = (prompt: PromptBuild): string[] => prompt.blocks.flatMap((block) => (block.type === "text" ? [block.text] : []));
+const texts = (prompt: PromptBuild): Array<string> => prompt.blocks.flatMap((block) => (block.type === "text" ? [block.text] : []));
 const acceptAll = (prompt: PromptBuild): void => prompt.commit(prompt.parts);
 function streamed(state: SyncState, prompt: PromptBuild, answer: AssistantMessage): void {
 	state.ownStamps.add(answer.timestamp);
@@ -59,7 +48,7 @@ function streamed(state: SyncState, prompt: PromptBuild, answer: AssistantMessag
 	noteStreamed(state, answer);
 }
 
-test("a foreign reply in history is seeded once, and the request's users go as user blocks", () => {
+void test("a foreign reply in history is seeded once, and the request's users go as user blocks", () => {
 	const state = newSyncState("");
 	const u1 = user("first");
 	const foreign = reply("from another model", { provider: "other" });
@@ -83,7 +72,7 @@ test("a foreign reply in history is seeded once, and the request's users go as u
 	assert.doesNotMatch(texts(again)[0]!, /from another model/);
 });
 
-test("a seed the payload left out is sent again with the next prompt", () => {
+void test("a seed the payload left out is sent again with the next prompt", () => {
 	const state = newSyncState("");
 	const messages = [user("old"), reply("foreign", { provider: "other" }), user("new")];
 	const first = build(state, messages);
@@ -93,8 +82,8 @@ test("a seed the payload left out is sent again with the next prompt", () => {
 	assert.match(texts(build(state, messages))[0]!, /^<conversation-history>/);
 });
 
-test("an omitted seed keeps the anchor before the history it carried", () => {
-	const setUp = (): { state: SyncState; messages: Message[]; own: AssistantMessage } => {
+void test("an omitted seed keeps the anchor before the history it carried", () => {
+	const setUp = (): { state: SyncState; messages: Array<Message>; own: AssistantMessage } => {
 		const state = newSyncState("");
 		const u1 = user("one");
 		state.delivered.add(messageKey(u1));
@@ -115,7 +104,7 @@ test("an omitted seed keeps the anchor before the history it carried", () => {
 	assert.match(texts(build(omitted.state, omitted.messages))[0]!, /^<conversation-history>[\s\S]*foreign/);
 });
 
-test("own replies move the anchor, so later prompts carry only what follows them", () => {
+void test("own replies move the anchor, so later prompts carry only what follows them", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	const first = build(state, [u1]);
@@ -129,7 +118,7 @@ test("own replies move the anchor, so later prompts carry only what follows them
 	assert.equal(state.first, messageKey(u1));
 });
 
-test("with nothing new, a retried request sends its last user again", () => {
+void test("with nothing new, a retried request sends its last user again", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	const failed = reply("failed", { stopReason: "error" });
@@ -137,7 +126,7 @@ test("with nothing new, a retried request sends its last user again", () => {
 	assert.deepEqual(texts(build(state, [u1, failed])), ["one"]);
 });
 
-test("noteStreamed records own replies Pi keeps, and diverged sees a fork that keeps an earlier one", () => {
+void test("noteStreamed records own replies Pi keeps, and diverged sees a fork that keeps an earlier one", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	const a1 = reply("answer one");
@@ -155,7 +144,7 @@ test("noteStreamed records own replies Pi keeps, and diverged sees a fork that k
 	assert.equal(diverged(state, [u1, a1, u3]), true, "the anchor A1 is still there, but the newest reply A2 is gone");
 });
 
-test("noteStreamed ignores error replies and replies the session did not stream", () => {
+void test("noteStreamed ignores error replies and replies the session did not stream", () => {
 	const state = newSyncState("");
 	const failed = reply("failed", { stopReason: "error" });
 	state.ownStamps.add(failed.timestamp);
@@ -169,7 +158,7 @@ test("noteStreamed ignores error replies and replies the session did not stream"
 	assert.equal(state.lastStreamed, aborted.timestamp);
 });
 
-test("diverged sees a replaced first message", () => {
+void test("diverged sees a replaced first message", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	acceptAll(build(state, [u1]));
@@ -177,7 +166,7 @@ test("diverged sees a replaced first message", () => {
 	assert.equal(diverged(state, [user("summary"), user("two")]), true);
 });
 
-test("kept holds only delivered messages a later request still held", () => {
+void test("kept holds only delivered messages a later request still held", () => {
 	const state = newSyncState("");
 	const added = user("added for one request");
 	const u1 = user("one");
@@ -194,7 +183,7 @@ test("kept holds only delivered messages a later request still held", () => {
 	assert.equal(diverged(state, [a1, u2]), true, "a kept user is gone");
 });
 
-test("diverged sees a kept user removed while the first message stays", () => {
+void test("diverged sees a kept user removed while the first message stays", () => {
 	const state = newSyncState("");
 	const u0 = user("zero");
 	const a0 = reply("answer zero", { provider: "other" });
@@ -208,7 +197,7 @@ test("diverged sees a kept user removed while the first message stays", () => {
 	assert.equal(diverged(state, [u0, a0, u2]), true);
 });
 
-test("a pending steer goes as a late user block, never inside the seed", () => {
+void test("a pending steer goes as a late user block, never inside the seed", () => {
 	const state = newSyncState("");
 	const steers = new PendingSteers();
 	const steer = user("STEER");
@@ -229,7 +218,7 @@ test("a pending steer goes as a late user block, never inside the seed", () => {
 	assert.ok(state.delivered.has(messageKey(steer)));
 });
 
-test("pending steers off the active branch or already delivered are forgotten", () => {
+void test("pending steers off the active branch or already delivered are forgotten", () => {
 	const state = newSyncState("");
 	const steers = new PendingSteers();
 	const offBranch = user("gone");
@@ -244,7 +233,7 @@ test("pending steers off the active branch or already delivered are forgotten", 
 	assert.ok(!steers.has(OWNER, messageKey(offBranch)));
 });
 
-test("pending steers are kept per owner", () => {
+void test("pending steers are kept per owner", () => {
 	const steers = new PendingSteers();
 	const steer = user("STEER");
 	steers.hold(OWNER, [steer]);
@@ -253,7 +242,7 @@ test("pending steers are kept per owner", () => {
 	assert.equal(steers.recover(OWNER, [steer], newSyncState("")).length, 1, "holding twice keeps one entry");
 });
 
-test("a steer rejected twice is dropped: neither sent nor seeded", () => {
+void test("a steer rejected twice is dropped: neither sent nor seeded", () => {
 	const state = newSyncState("");
 	const steers = new PendingSteers();
 	const steer = user("STEER");
@@ -268,7 +257,7 @@ test("a steer rejected twice is dropped: neither sent nor seeded", () => {
 	assert.ok(!texts(prompt).includes(LATE_STEER_NOTE));
 });
 
-test("there is nothing to send when the only user is a dropped steer", () => {
+void test("there is nothing to send when the only user is a dropped steer", () => {
 	const state = newSyncState("");
 	const steers = new PendingSteers();
 	const steer = user("STEER");
@@ -289,7 +278,7 @@ test("there is nothing to send when the only user is a dropped steer", () => {
 	assert.equal(result, null);
 });
 
-test("a user the payload left out is held as a pending steer", () => {
+void test("a user the payload left out is held as a pending steer", () => {
 	const state = newSyncState("");
 	const steers = new PendingSteers();
 	const u1 = user("one");
@@ -301,14 +290,14 @@ test("a user the payload left out is held as a pending steer", () => {
 	assert.ok(steers.has(OWNER, messageKey(u2)));
 });
 
-test("nothing is recorded until the prompt is committed", () => {
+void test("nothing is recorded until the prompt is committed", () => {
 	const state = newSyncState("");
 	const before = structuredClone(state);
 	build(state, [user("one"), reply("foreign", { provider: "other" }), user("two")], { systemPrompt: "Be brief." });
 	assert.deepEqual(state, before);
 });
 
-test("the system prompt goes once, again when it changes, and never when off or already in the session", () => {
+void test("the system prompt goes once, again when it changes, and never when off or already in the session", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	const first = build(state, [u1], { systemPrompt: "Be brief." });
@@ -324,7 +313,7 @@ test("the system prompt goes once, again when it changes, and never when off or 
 	assert.deepEqual(texts(build(newSyncState("Be brief."), [u1], { systemPrompt: "" })), ["one"]);
 });
 
-test("system instructions the payload left out are sent again", () => {
+void test("system instructions the payload left out are sent again", () => {
 	const state = newSyncState("");
 	const u1 = user("one");
 	const first = build(state, [u1], { systemPrompt: "Be brief." });
@@ -333,7 +322,7 @@ test("system instructions the payload left out are sent again", () => {
 	assert.match(texts(build(state, [u1, user("two")], { systemPrompt: "Be brief." }))[0]!, /^<system-instructions>/);
 });
 
-test("partsIn counts a rewritten block as not sent, and a rebuilt identical one as sent", () => {
+void test("partsIn counts a rewritten block as not sent, and a rebuilt identical one as sent", () => {
 	const state = newSyncState("");
 	const prompt = build(state, [user("one"), user("two")]);
 	const rebuilt = prompt.blocks.map((block) => ({ ...block }));
@@ -342,7 +331,7 @@ test("partsIn counts a rewritten block as not sent, and a rebuilt identical one 
 	assert.deepEqual(partsIn(prompt.parts, { prompt: rewritten }), prompt.parts.slice(0, 1));
 });
 
-test("partsIn treats ambiguous rebuilt identical blocks as not sent, while kept references stay distinct", () => {
+void test("partsIn treats ambiguous rebuilt identical blocks as not sent, while kept references stay distinct", () => {
 	const state = newSyncState("");
 	const prompt = build(state, [user("same"), user("same")]);
 	assert.equal(prompt.parts.length, 2);
@@ -354,7 +343,7 @@ test("partsIn treats ambiguous rebuilt identical blocks as not sent, while kept 
 	assert.deepEqual(partsIn(prompt.parts, { prompt: keptSecond }), prompt.parts.slice(1, 2));
 });
 
-test("session sync keeps distinct messages with identical timestamp and length separate", () => {
+void test("session sync keeps distinct messages with identical timestamp and length separate", () => {
 	const state = newSyncState("");
 	const sameStamp = ++clock;
 	const first: UserMessage = { role: "user", content: [{ type: "text", text: "alpha" }], timestamp: sameStamp };
