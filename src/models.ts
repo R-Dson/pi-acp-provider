@@ -57,8 +57,11 @@ function toModel(agentId: string, id: string, name: string, thinking: ThinkingLe
 	};
 }
 
-/** The thinking levels `thoughtLevel` selects, or none when it does not select any. */
-const toMap = (select: AcpSelect | undefined): ThinkingLevelMap | undefined => (select ? thinkingLevelMap(select) : undefined);
+/** The thinking levels `select` offers, as Pi's thinking level map; none when it selects none. */
+const levelsOf = (select: AcpSelect | undefined): ThinkingLevelMap | undefined => (select ? thinkingLevelMap(select) : undefined);
+
+/** No model was probed, so every offered model takes the initial `thought_level`. */
+const NO_PROBED_MODELS: ReadonlyMap<string, AcpSelect | undefined> = new Map();
 
 /**
  * The agent's default model, then one model per model its session offers. The default model takes
@@ -71,15 +74,13 @@ function agentModels(
 	perModel: ReadonlyMap<string, AcpSelect | undefined>,
 	initialThought: AcpSelect | undefined,
 ): Array<Model<typeof ACP_API>> {
+	// WHY: mapped once for all the models that take it; a model probed with no `thought_level` has the key.
+	const initial = levelsOf(initialThought);
+	const levels = (model: string): ThinkingLevelMap | undefined => (perModel.has(model) ? levelsOf(perModel.get(model)) : initial);
 	return [
-		toModel(agent.id, agent.id, agent.name, toMap(initialThought)),
+		toModel(agent.id, agent.id, agent.name, initial),
 		...(config?.model?.choices ?? []).map((choice) =>
-			toModel(
-				agent.id,
-				`${agent.id}/${choice.value}`,
-				`${choice.name} (${agent.name})`,
-				toMap(perModel.has(choice.value) ? perModel.get(choice.value) : initialThought),
-			),
+			toModel(agent.id, `${agent.id}/${choice.value}`, `${choice.name} (${agent.name})`, levels(choice.value)),
 		),
 	];
 }
@@ -134,29 +135,14 @@ export function isStoredModel(model: unknown): model is Model<Api> {
 	return strings && numbers && costs && input && levels && model.provider === ACP_PROVIDER_ID && typeof model.reasoning === "boolean";
 }
 
-/** Context windows by Pi model id; `seeded` holds those still only from the startup catalogue, not reported since. */
-class ReportedWindows extends Map<string, number> {
-	readonly seeded = new Set<string>();
-
-	override set(id: string, window: number): this {
-		this.seeded.delete(id);
-		return super.set(id, window);
-	}
-
-	seed(id: string, window: number): void {
-		super.set(id, window);
-		this.seeded.add(id);
-	}
-}
-
 export function createModelCatalog({
 	storedModels,
 	agents,
 	getClient,
 	log,
 }: {
-	/** The `acp` catalogue Pi persisted, seeded before the first discovery; none when unknown. */
-	storedModels?: ReadonlyArray<Model<Api>> | undefined;
+	/** Records of the `acp` catalogue Pi persisted, seeded before the first discovery; none when unknown. */
+	storedModels?: ReadonlyArray<unknown> | undefined;
 	agents: ReadonlyMap<string, AcpAgentConfig>;
 	getClient: (agent: AcpAgentConfig) => AcpClient;
 	log: ((message: string) => void) | undefined;
@@ -164,7 +150,13 @@ export function createModelCatalog({
 	/** Each agent's models from discovery (or the persisted catalog); default model only until then. */
 	const discovered = new Map<string, Array<Model<Api>>>();
 	/** The context window each model's agent last reported in `usage_update.size`, by Pi model id. */
-	const reportedWindows = new ReportedWindows();
+	const reportedWindows = new Map<string, number>();
+	/**
+	 * Windows known only from the startup catalogue, by Pi model id, until a turn reports one.
+	 * WHY: another Pi process may have written a newer catalogue since; Pi's own copy, handed to the first
+	 * refresh, replaces the startup one wholly, or publishing the startup copy back would undo it.
+	 */
+	const seededWindows = new Map<string, number>();
 	/**
 	 * Agents whose list is still the catalogue read at startup.
 	 * WHY: another Pi process may have written a newer catalogue since; Pi's own copy, handed to the first
@@ -188,13 +180,10 @@ export function createModelCatalog({
 	const newStage = (): CatalogueStage => ({ discovered: new Map(discovered), provisional: new Set(provisional), dropSeeded: false, windows: new Map() });
 	/** WHY: a window a turn reported, even while the refresh ran, is newer than any persisted one. */
 	const stagedWindow = (stage: CatalogueStage, id: string): number | undefined =>
-		(stage.dropSeeded && reportedWindows.seeded.has(id) ? undefined : reportedWindows.get(id)) ?? stage.windows.get(id);
+		reportedWindows.get(id) ?? (stage.dropSeeded ? undefined : seededWindows.get(id)) ?? stage.windows.get(id);
 	function install(stage: CatalogueStage): void {
 		if (stage.dropSeeded) {
-			for (const id of reportedWindows.seeded) {
-				reportedWindows.delete(id);
-			}
-			reportedWindows.seeded.clear();
+			seededWindows.clear();
 		}
 		for (const [id, window] of stage.windows) {
 			if (!reportedWindows.has(id)) {
@@ -213,7 +202,7 @@ export function createModelCatalog({
 
 	/** Stages persisted models for agents not yet discovered in this process (or only from the startup copy). */
 	function restore(storedModels: ReadonlyArray<unknown>, stage: CatalogueStage, startup = false): void {
-		// Windows a turn reported since startup are not in `seeded`, so they stay.
+		// Windows a turn reported since startup are in `reportedWindows`, so they stay.
 		if (!startup) {
 			stage.dropSeeded = true;
 		}
@@ -232,7 +221,7 @@ export function createModelCatalog({
 			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
 			if (window !== DEFAULT_CONTEXT_WINDOW && stagedWindow(stage, model.id) === undefined) {
 				if (startup) {
-					reportedWindows.seed(model.id, window);
+					seededWindows.set(model.id, window);
 				} else {
 					stage.windows.set(model.id, window);
 				}
@@ -271,7 +260,7 @@ export function createModelCatalog({
 	// A models.json `modelOverrides` entry still wins: Pi applies it on top of these models.
 	const buildModels = (stage: CatalogueStage) =>
 		[...agents.values()].flatMap((agent) =>
-			(stage.discovered.get(agent.id) ?? agentModels(agent, undefined, new Map(), undefined)).map((model) => {
+			(stage.discovered.get(agent.id) ?? agentModels(agent, undefined, NO_PROBED_MODELS, undefined)).map((model) => {
 				const reported = stagedWindow(stage, model.id);
 				return reported === undefined || reported === model.contextWindow ? model : { ...model, contextWindow: reported };
 			}),

@@ -151,11 +151,11 @@ function spyOnMcpCalls(t: TestContext): { turns: Array<LiveTurn>; calls: Array<S
 	type Dispatch = (...args: Array<unknown>) => Promise<object | null>;
 	const server = PiMcpServer.prototype as unknown as { dispatch: Dispatch };
 	const dispatch = server.dispatch;
-	// WHY: `dispatch` adds a call's controller to `inflight` (its fourth argument) under the request id before its first await.
+	// WHY: `dispatch` adds a call's controller to the connection's `inflight` map (its second argument) under the request id before its first await.
 	t.mock.method(server, "dispatch", function (this: unknown, ...args: Array<unknown>) {
 		const reply = dispatch.apply(this, args);
 		const message = args[0] as { method?: unknown; id?: unknown };
-		const controller = (args[3] as Map<unknown, AbortController>).get(message.id);
+		const controller = (args[1] as { inflight: Map<unknown, AbortController> }).inflight.get(message.id);
 		if (message.method === "tools/call" && controller) {
 			calls.push({ controller, reply });
 		}

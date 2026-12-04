@@ -9,11 +9,9 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { autoReject, errorMessage, isRecord } from "./acp.ts";
-import { isStoredModel } from "./models.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
 import { ACP_PROVIDER_ID, createAcpProvider } from "./provider.ts";
@@ -39,7 +37,8 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
 }
 
 /**
- * The `acp` catalogue Pi persisted in `models-store.json`; none when the file is missing or malformed.
+ * The `acp` catalogue Pi persisted in `models-store.json`, its records as written; none when the file is
+ * missing or malformed. Each record is checked when the catalogue seeds the provider's models.
  * WHY: Pi hands this catalogue over only through a model refresh, and at startup an unawaited
  * registration refresh can supersede the awaited one, so print mode, `--list-models` and routers
  * resolving models would otherwise see just the default `acp/<agent id>` models.
@@ -47,7 +46,7 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
  * extensions which store its runtime uses. An SDK runtime with a custom `modelsStorePath` or an in-memory
  * store lists this catalogue until its first refresh, which replaces it wholly with that store's entries.
  */
-function loadStoredModels(log: ((message: string) => void) | undefined): Array<Model<Api>> | undefined {
+function loadStoredModels(log: ((message: string) => void) | undefined): Array<unknown> | undefined {
 	const path = join(getAgentDir(), "models-store.json");
 	let json: unknown;
 	try {
@@ -63,7 +62,8 @@ function loadStoredModels(log: ((message: string) => void) | undefined): Array<M
 	if (!isRecord(entry) || !Array.isArray(entry.models)) {
 		return undefined;
 	}
-	return entry.models.filter(isStoredModel);
+	// WHY: `Array.isArray` types the records `any[]`; the copy gives them the `unknown[]` the catalogue checks them as.
+	return entry.models.map((model: unknown) => model);
 }
 
 export default function acpExtension(pi: ExtensionAPI): void {

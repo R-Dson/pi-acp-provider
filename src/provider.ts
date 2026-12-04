@@ -75,8 +75,8 @@ export interface AcpProviderOptions {
 	cancelGraceMs?: number;
 	/** Maximum byte length of a single JSON-RPC line from an agent's stdout (default 64 MiB). */
 	maxLineBytes?: number;
-	/** The persisted catalogue, listed from registration instead of after Pi's first model refresh. */
-	storedModels?: ReadonlyArray<Model<Api>> | undefined;
+	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
+	storedModels?: ReadonlyArray<unknown> | undefined;
 }
 
 export interface AcpProviderHandle {
@@ -109,6 +109,9 @@ function toMcpResult(message: ToolResultMessage): McpCallResult {
 
 /** The hook payload's serialized form and what each sent block was serialized from. */
 type SerializedPayload = { wire: unknown; prompt: Array<SentBlock> };
+
+/** What became of a request that waited to continue a turn: it handed everything over, or it stopped waiting. */
+type Continued = "continued" | "aborted" | "superseded";
 
 /**
  * A hook's payload as the agent gets it, serialized exactly once, with the value each sent prompt block was
@@ -337,19 +340,19 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const continuation = live.beginContinuation();
 			syncOf(live)?.ownStamps.add(message.timestamp);
 			stream.push({ type: "start", partial: message });
-			const aborted = await continueTurn(live, tail, continuation, signal);
-			if (aborted) {
+			const stopped = await continueTurn(live, tail, continuation, signal);
+			if (stopped === "aborted") {
 				live.abortContinuation(continuation);
 				// WHY: an aborted request never attaches: attaching would first stream the events buffered while Pi
 				// ran tools, and could end this request at a buffered tool call instead of as aborted.
 				writer.fail("aborted", "Request was aborted");
 				return;
 			}
-			continuation.done = true;
-			if (!live.isNewestContinuation(continuation)) {
+			if (stopped === "superseded") {
 				writer.fail("aborted", "A newer request continued this ACP turn.");
 				return;
 			}
+			continuation.end();
 			live.attach(writer, signal);
 			return;
 		}
@@ -456,14 +459,14 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		tail: ReadonlyArray<Message>,
 		continuation: Continuation,
 		signal: AbortSignal | undefined,
-	): Promise<boolean> {
+	): Promise<Continued> {
 		const state = syncOf(turn);
 		// WARN: a continuation that stops waiting, aborted or superseded, is marked done in the same step, before
 		// its caller resumes: a newer one aborted in between would otherwise hand the turn back to it, and it would
 		// attach without having handed over the tool results or queued the fallback it skipped.
-		const stop = (aborted: boolean): boolean => {
-			continuation.done = true;
-			return aborted;
+		const stop = (reason: "aborted" | "superseded"): "aborted" | "superseded" => {
+			continuation.end();
+			return reason;
 		};
 		const isNewest = (): boolean => turn.isNewestContinuation(continuation);
 		const results = tail.filter(
@@ -482,12 +485,12 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const out = turn.steeringRequest;
 		if (out) {
 			const steered = await waitFor(out.steered);
-			if (steered === undefined || signal?.aborted) {
-				return stop(true);
-			}
-			if (!isNewest()) {
-				return stop(false);
-			}
+		if (steered === undefined || signal?.aborted) {
+			return stop("aborted");
+		}
+		if (!isNewest()) {
+			return stop("superseded");
+		}
 			const inTail = new Set(tail.map(messageKey));
 			if (!steered) {
 				refused = out.steers.filter((steer) => inTail.has(messageKey(steer)) && !state?.delivered.has(messageKey(steer)));
@@ -524,12 +527,12 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			});
 			const delivered = await waitFor(request.steered);
 			// WHY: a newer request continued the turn meanwhile; it waited for this answer and handles this tail's results and steers.
-			if (delivered === undefined || signal?.aborted) {
-				return stop(true);
-			}
-			if (!isNewest()) {
-				return stop(false);
-			}
+		if (delivered === undefined || signal?.aborted) {
+			return stop("aborted");
+		}
+		if (!isNewest()) {
+			return stop("superseded");
+		}
 			steerDelivered = delivered;
 		}
 		for (const [index, result] of results.entries()) {
@@ -554,7 +557,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			turn.settlePiCall(result.toolCallId, reply);
 		}
 		if (steerDelivered) {
-			return false;
+			return "continued";
 		}
 		pendingSteers.hold(turn.key, steers);
 		turn.enqueuePrompt({
@@ -562,7 +565,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			commit: () => pendingSteers.deliver(turn.key, syncOf(turn), steerKeys),
 			steers: steerKeys,
 		});
-		return false;
+		return "continued";
 	}
 
 	/** Whether the agent took `blocks` as a steer of its running turn; a failed request counts as refused. */

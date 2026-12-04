@@ -243,6 +243,19 @@ const rpcError = (id: JsonRpcId | null, code: number, message: string) => ({ jso
 /** In-flight `tools/call` requests of one connection or HTTP MCP session, for `notifications/cancelled`. */
 type Inflight = Map<JsonRpcId, AbortController>;
 
+/** One connection to an agent's MCP client: who it is for and what the calls it starts belong to. */
+interface McpPeer {
+	agentId: string;
+	nonce: string;
+	/** Its requests in flight, by id, so `notifications/cancelled` can abort them. */
+	inflight: Inflight;
+	/** The calls started for one HTTP request, so the caller aborts exactly those when the client goes away; none over stdio. */
+	owned: Set<AbortController> | undefined;
+	transport: McpTransport;
+	/** The turn the message was admitted to (see `admit`); undefined when none did. */
+	admission: unknown;
+}
+
 /** An HTTP MCP session, issued as `Mcp-Session-Id` on `initialize`, so a cancellation in a later POST reaches its call. */
 interface HttpSession {
 	nonce: string;
@@ -404,19 +417,11 @@ export class PiMcpServer {
 
 	/**
 	 * Answers one JSON-RPC message; null for notifications and responses. Never rejects.
-	 * A `tools/call` it starts adds its controller to `owned`, so the caller can abort exactly its own calls.
+	 * A `tools/call` it starts adds its controller to `peer.owned`, so the caller can abort exactly its own calls.
 	 */
-	private async handle(
-		message: unknown,
-		agentId: string,
-		nonce: string,
-		inflight: Inflight,
-		owned: Set<AbortController> | undefined,
-		transport: McpTransport,
-		admission: unknown,
-	): Promise<object | null> {
+	private async handle(message: unknown, peer: McpPeer): Promise<object | null> {
 		try {
-			return await this.dispatch(message, agentId, nonce, inflight, owned, transport, admission);
+			return await this.dispatch(message, peer);
 		} catch (error) {
 			const id = isRecord(message) && (typeof message.id === "string" || typeof message.id === "number") ? message.id : null;
 			this.options.log?.(`mcp request failed: ${errorMessage(error)}`);
@@ -424,15 +429,8 @@ export class PiMcpServer {
 		}
 	}
 
-	private async dispatch(
-		message: unknown,
-		agentId: string,
-		nonce: string,
-		inflight: Inflight,
-		owned: Set<AbortController> | undefined,
-		transport: McpTransport,
-		admission: unknown,
-	): Promise<object | null> {
+	private async dispatch(message: unknown, peer: McpPeer): Promise<object | null> {
+		const { agentId, nonce, inflight, owned, transport, admission } = peer;
 		if (!isRecord(message) || typeof message.method !== "string") {
 			return null;
 		}
@@ -602,7 +600,8 @@ export class PiMcpServer {
 				controller.abort();
 			}
 		});
-		const replies = (await Promise.all(messages.map((message) => this.handle(message, agentId, nonce, inflight, owned, "http", admission)))).filter(
+		const peer: McpPeer = { agentId, nonce, inflight, owned, transport: "http", admission };
+		const replies = (await Promise.all(messages.map((message) => this.handle(message, peer)))).filter(
 			(reply): reply is object => reply !== null,
 		);
 		if (response.destroyed || response.writableEnded) {
@@ -684,7 +683,7 @@ export class PiMcpServer {
 				if (!this.sockets.has(socket)) {
 					return;
 				}
-				void this.handle(message, owner.agentId, owner.nonce, inflight, undefined, "stdio", admission).then((reply) => {
+				void this.handle(message, { ...owner, inflight, owned: undefined, transport: "stdio", admission }).then((reply) => {
 					if (reply && socket.writable) {
 						socket.write(`${JSON.stringify(reply)}\n`);
 					}

@@ -108,14 +108,30 @@ interface LiveTurnSetup {
 	onRawUpdate: ((params: unknown) => void) | undefined;
 }
 
-/** A Pi request continuing a live turn, linked to the one it took over from; `done` once it stopped waiting. */
-export interface Continuation {
+/**
+ * A Pi request continuing a live turn, linked to the one it took over from.
+ * `done` once it stopped waiting, so that it is never handed the turn back.
+ */
+export class Continuation {
 	readonly previous: Continuation | undefined;
-	done: boolean;
+	#done = false;
+
+	constructor(previous: Continuation | undefined) {
+		this.previous = previous;
+	}
+
+	get done(): boolean {
+		return this.#done;
+	}
+
+	/** Marks the request as no longer waiting, whether it attached, was aborted or was superseded. */
+	end(): void {
+		this.#done = true;
+	}
 }
 
 /** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
-export interface SteeringRequest {
+interface SteeringRequest {
 	readonly steers: ReadonlyArray<UserMessage>;
 	readonly steered: Promise<boolean>;
 }
@@ -289,7 +305,7 @@ export class LiveTurn {
 	 * attached ends itself instead of displacing the newer writer.
 	 */
 	beginContinuation(): Continuation {
-		const continuation: Continuation = { previous: this.#continuation, done: false };
+		const continuation = new Continuation(this.#continuation);
 		this.#continuation = continuation;
 		return continuation;
 	}
@@ -305,7 +321,7 @@ export class LiveTurn {
 	 * the turn back and goes on with it; the turn is cancelled only when no request is left to continue it.
 	 */
 	abortContinuation(continuation: Continuation): void {
-		continuation.done = true;
+		continuation.end();
 		if (this.#continuation === continuation) {
 			let survivor = continuation.previous;
 			while (survivor?.done) {
