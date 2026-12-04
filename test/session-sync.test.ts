@@ -33,9 +33,9 @@ const reply = (text: string, options: { provider?: string; stopReason?: StopReas
 
 const OWNER = "fake\u0000conversation";
 
-function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild {
+function buildMaybe(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild | null {
 	const steers = overrides.steers ?? new PendingSteers();
-	const result = buildPromptBlocks({
+	return buildPromptBlocks({
 		systemPromptMode: "prompt",
 		systemPrompt: "",
 		state,
@@ -47,6 +47,10 @@ function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Pa
 		owner: OWNER,
 		...overrides,
 	});
+}
+
+function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild {
+	const result = buildMaybe(state, messages, overrides);
 	assert.ok(result, "expected a prompt");
 	return result;
 }
@@ -143,20 +147,9 @@ void test("a new empty user after a failed, delivered request does not replay th
 	const failed = reply("failed", { stopReason: "error" });
 	streamed(state, build(state, [u1]), failed);
 	const empty = user("");
-	const steers = new PendingSteers();
 	const messages = [u1, failed, empty];
 	const delivered = [...state.delivered];
-	const prompt = buildPromptBlocks({
-		systemPromptMode: "prompt",
-		systemPrompt: "",
-		state,
-		messages,
-		held: steers.recover(OWNER, messages, state),
-		images: false,
-		replyTimestamp: ++clock,
-		steers,
-		owner: OWNER,
-	});
+	const prompt = buildMaybe(state, messages);
 	assert.equal(prompt, null, "the delivered request is not sent again");
 	assert.deepEqual([...state.delivered], delivered, "nothing new is recorded");
 	assert.ok(!state.delivered.has(messageKey(empty)));
@@ -176,17 +169,7 @@ void test("a newer steer dropped after a failed, delivered request does not let 
 	steers.reject(OWNER, [messageKey(steer)]);
 	steers.reject(OWNER, [messageKey(steer)]);
 	const delivered = [...state.delivered];
-	const retry = buildPromptBlocks({
-		systemPromptMode: "prompt",
-		systemPrompt: "",
-		state,
-		messages,
-		held: steers.recover(OWNER, messages, state),
-		images: false,
-		replyTimestamp: ++clock,
-		steers,
-		owner: OWNER,
-	});
+	const retry = buildMaybe(state, messages, { steers });
 	assert.equal(retry, null, "the accepted request is not sent again");
 	assert.deepEqual([...state.delivered], delivered);
 });
@@ -329,17 +312,7 @@ void test("there is nothing to send when the only user is a dropped steer", () =
 	steers.hold(OWNER, [steer]);
 	steers.reject(OWNER, [messageKey(steer)]);
 	steers.reject(OWNER, [messageKey(steer)]);
-	const result = buildPromptBlocks({
-		systemPromptMode: "prompt",
-		systemPrompt: "",
-		state,
-		messages: [steer],
-		held: steers.recover(OWNER, [steer], state),
-		images: false,
-		replyTimestamp: ++clock,
-		steers,
-		owner: OWNER,
-	});
+	const result = buildMaybe(state, [steer], { steers });
 	assert.equal(result, null);
 });
 
@@ -437,18 +410,7 @@ void test("an empty user message is neither sent nor recorded", () => {
 	const state = newSyncState("");
 	const empty: UserMessage = { role: "user", content: [{ type: "text", text: "" }], timestamp: ++clock };
 	const blank: UserMessage = { role: "user", content: "", timestamp: ++clock };
-	const steers = new PendingSteers();
-	const none = buildPromptBlocks({
-		systemPromptMode: "prompt",
-		systemPrompt: "",
-		state,
-		messages: [empty, blank],
-		held: steers.recover(OWNER, [empty, blank], state),
-		images: false,
-		replyTimestamp: ++clock,
-		steers,
-		owner: OWNER,
-	});
+	const none = buildMaybe(state, [empty, blank]);
 	assert.equal(none, null, "no prompt [] is built");
 	const one = user("one");
 	const prompt = build(state, [one, empty]);

@@ -9,7 +9,7 @@ import { AcpClient, AcpRpcError } from "../src/acp-client.ts";
 import type { AcpClientOptions, ServerRequestHandler } from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage } from "../src/acp.ts";
 import type { AcpSessionUpdate } from "../src/acp.ts";
-import { fakePath, sleep, until } from "./helpers.ts";
+import { fakePath, newGateDir, sleep, until } from "./helpers.ts";
 
 const clients: Array<AcpClient> = [];
 test.afterEach(() => {
@@ -191,8 +191,7 @@ void test("a new session that fails after a drain timeout restarts the agent", a
 });
 
 void test("a replacement session that fails after its caller aborted still restarts the agent", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	let restarting = false;
 	const client = makeClient({
 		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_GATE: "1", FAKE_GATE_DIR: gateDir } },

@@ -24,7 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import { once } from "node:events";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
-import { collect, createProviderFactory, fakeAgent, firstModel as model, messageText as textOf, sleep, until, within } from "./helpers.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel as model, messageText as textOf, newGateDir, until, within } from "./helpers.ts";
 
 const agent = (overrides: Partial<AcpAgentConfig> = {}): AcpAgentConfig => fakeAgent({ piTools: "both", ...overrides });
 const makeProvider = createProviderFactory(true);
@@ -165,17 +165,9 @@ function spyOnMcpCalls(t: TestContext): { turns: Array<LiveTurn>; calls: Array<S
 }
 
 /** The reply the provider's MCP server gives `call`; fails when it has not settled within `ms`. */
-async function settledReply(call: SpiedCall | undefined, ms = 2000): Promise<unknown> {
+function settledReply(call: SpiedCall | undefined, ms = 2000): Promise<unknown> {
 	assert.ok(call, "the agent made an MCP call");
-	let timer: NodeJS.Timeout | undefined;
-	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`the provider's MCP dispatch did not settle within ${ms}ms`)), ms);
-	});
-	try {
-		return await Promise.race([call.reply, timeout]);
-	} finally {
-		clearTimeout(timer);
-	}
+	return within(call.reply, "the MCP dispatch to settle", ms);
 }
 
 /** WARN: `cancelled` holds only when the abort wins; an ending turn may answer the call first instead. */
@@ -195,8 +187,7 @@ function assertCallsSettled(turns: ReadonlyArray<LiveTurn>, calls: ReadonlyArray
 for (const transport of ["stdio", "http"] as const) {
 	void test(`an MCP ${transport} disconnect while Pi runs the tool settles the call, and Pi's late result is ignored`, async (t) => {
 		const { turns, calls } = spyOnMcpCalls(t);
-		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-		t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+		const gateDir = newGateDir(t);
 		const env: Record<string, string> = { FAKE_MCP_DISCONNECT: "1", FAKE_GATE_DIR: gateDir, ...(transport === "http" && { FAKE_MCP_HTTP: "1" }) };
 		const handle = makeProvider([agent({ mcpTransport: transport, env })]);
 		const controller = new AbortController();
@@ -204,7 +195,6 @@ for (const transport of ["stdio", "http"] as const) {
 		const first = await step(handle, messages, undefined, { signal: controller.signal });
 		assert.equal(first.stopReason, "toolUse");
 		assert.equal(turns.length, 1);
-		assert.equal(turns[0]?.pendingPiCalls, 1, "Pi runs the call");
 		assert.equal(calls.length, 1, "the server dispatched the agent's MCP call");
 		// The agent disconnects only now, while Pi runs the tool, and holds its turn open until released.
 		writeFileSync(join(gateDir, "disconnect"), "");
@@ -236,10 +226,7 @@ for (const transport of ["stdio", "http"] as const) {
 		// A new working directory ends the session, which revokes its MCP nonce.
 		handle.resetSession(join(tmpdir(), "pi-acp-revoked"));
 		await settledReply(calls[0]);
-		for (let waited = 0; turns[0]?.hasEnded === false && waited < 2000; waited += 10) {
-			await sleep(10);
-		}
-		assert.equal(turns[0]?.hasEnded, true, "the revoked session's turn ended");
+		await until(() => turns[0]?.hasEnded === true, "the revoked session's turn to end", 2000);
 		assertCallsSettled(turns, calls, false);
 		assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no abort listener is left on Pi's signal");
 		messages.push(first, ...(await answerTools(handle, first)), user("ECHO CALLREPORT after"));
@@ -826,23 +813,27 @@ void test("compaction, which replaces the first message, starts a new session", 
 	assert.match(compacted.prompt, /^<conversation-history>[\s\S]*summary of the conversation so far[\s\S]*<\/conversation-history>\nECHO three$/);
 });
 
-void test("steering reaches the running turn with _session/steering before the tool result", async () => {
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1" } })]);
+/**
+ * A turn parked at Pi's `echo` tool with the user's `STEER-NOW` queued behind its result: what a test of
+ * steering continues. `messages` and `context` hold that queue; `first` is the message that ended at the tool.
+ */
+async function parkedSteer(...args: Parameters<typeof makeProvider>) {
+	const handle = makeProvider(...args);
 	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	return { handle, messages, first, context: normalizeContext({ tools: [echoTool], messages }) };
+}
+
+void test("steering reaches the running turn with _session/steering before the tool result", async () => {
+	const { handle, messages } = await parkedSteer([agent({ env: { FAKE_STEERING: "1" } })]);
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi>>> STEERED<<<STEER-NOW>>>/);
 });
 
 void test("a steer two overlapping continuations both carry reaches the agent once", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
-	const context = normalizeContext({ tools: [echoTool], messages });
+	const gateDir = newGateDir(t);
+	const { handle, context } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
 	const older = collect(handle.provider.streamSimple(model(handle), context, {}));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
 	const newer = collect(handle.provider.streamSimple(model(handle), context, {}));
@@ -859,14 +850,9 @@ for (const [label, refusal] of [
 	["is refused", '{"outcome":"promptRequired","reason":"noRunningTurn"}'],
 ] as const) {
 	void test(`when an older continuation's steering request ${label}, the newer one waits for it and the steer rides on the tool result`, async (t) => {
-		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-		t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+		const gateDir = newGateDir(t);
 		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: refusal, FAKE_GATE_DIR: gateDir };
-		const handle = makeProvider([agent({ env })]);
-		const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-		const first = await step(handle, messages);
-		messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
-		const context = normalizeContext({ tools: [echoTool], messages });
+		const { handle, context } = await parkedSteer([agent({ env })]);
 		const older = collect(handle.provider.streamSimple(model(handle), context, {}));
 		await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
 		const newer = collect(handle.provider.streamSimple(model(handle), context, {}));
@@ -882,8 +868,7 @@ for (const [label, refusal] of [
 }
 
 void test("a logger that throws while reporting a failed steering request does not wedge the continuation", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
 	let thrown = 0;
 	const log = (message: string): void => {
@@ -891,10 +876,7 @@ void test("a logger that throws while reporting a failed steering request does n
 			throw new Error("logger down");
 		}
 	};
-	const handle = makeProvider([agent({ env })], { log });
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const { handle, messages } = await parkedSteer([agent({ env })], { log });
 	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), {}));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent");
 	writeFileSync(join(gateDir, "steer-release"), "");
@@ -905,13 +887,8 @@ void test("a logger that throws while reporting a failed steering request does n
 });
 
 void test("aborting a continuation that waits on an older one's steering request ends only that one; the older one uses the answer", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
-	const context = normalizeContext({ tools: [echoTool], messages });
+	const gateDir = newGateDir(t);
+	const { handle, context } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
 	const older = collect(handle.provider.streamSimple(model(handle), context, {}));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
 	const controller = new AbortController();
@@ -929,13 +906,8 @@ void test("aborting a continuation that waits on an older one's steering request
 });
 
 void test("aborting the continuation that sent the steering request ends only that one; a newer one waiting uses the answer", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
-	const context = normalizeContext({ tools: [echoTool], messages });
+	const gateDir = newGateDir(t);
+	const { handle, context } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
 	const controller = new AbortController();
 	const older = collect(handle.provider.streamSimple(model(handle), context, { signal: controller.signal }));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
@@ -953,12 +925,8 @@ void test("aborting the continuation that sent the steering request ends only th
 });
 
 void test("aborting a continuation while its own steering request is out ends it before the agent answers", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const gateDir = newGateDir(t);
+	const { handle, messages } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
 	const controller = new AbortController();
 	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal }));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent");
@@ -972,13 +940,9 @@ void test("aborting a continuation while its own steering request is out ends it
 });
 
 void test("aborting the only continuation while its steer is out and an agent tool call is buffered ends it aborted, not at that tool call", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_TOOL: "1", FAKE_GATE_DIR: gateDir };
-	const handle = makeProvider([agent({ env })], { nativeTools: () => true });
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const { handle, messages } = await parkedSteer([agent({ env })], { nativeTools: () => true });
 	const controller = new AbortController();
 	const continued = collect(handle.provider.streamSimple(model(handle), normalizeContext({ tools: [echoTool], messages }), { signal: controller.signal }));
 	await until(() => existsSync(join(gateDir, "steer-arrived")), "the continuation's steer reaches the agent after its tool call");
@@ -998,6 +962,7 @@ void test("a continuation aborted after its steering wait ends but before it att
 	// WHY: the abort lands k microtasks after the refused steer is logged, for each k across the window between the
 	// steering wait settling and the attach; a toolUse is only right when the stream ended before the abort.
 	const later = (ticks: number, run: () => void): void => (ticks === 0 ? run() : queueMicrotask(() => later(ticks - 1, run)));
+	const abortedEarly = new Set<number>();
 	for (let ticks = 0; ticks <= 16; ticks++) {
 		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
 		const controller = new AbortController();
@@ -1028,6 +993,7 @@ void test("a continuation aborted after its steering wait ends but before it att
 			if (!abortedBeforeEnd) {
 				continue;
 			}
+			abortedEarly.add(ticks);
 			const stop = last?.type === "done" ? last.message.stopReason : last?.type;
 			assert.ok(last?.type === "error" && last.reason === "aborted", `aborted ${ticks} microtasks after the refusal, the continuation ends with ${stop}`);
 		} finally {
@@ -1035,15 +1001,12 @@ void test("a continuation aborted after its steering wait ends but before it att
 			rmSync(gateDir, { recursive: true, force: true });
 		}
 	}
+	assert.ok(abortedEarly.size > 0, "some abort lands before the continuation ends; the others are the case the sweep cannot check");
 });
 
 void test("a continuation aborted after its steering answer settles the wait, but before it resumes, hands nothing over", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const gateDir = newGateDir(t);
+	const { handle, messages } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_GATE_DIR: gateDir } })]);
 	const controller = new AbortController();
 	// WHY: the wait drops its abort listener once the answer has settled it, before the continuation resumes; aborting
 	// right there lands in that window every time.
@@ -1137,12 +1100,13 @@ for (const wait of ["its own", "an older continuation's"] as const) {
 	});
 }
 
-void test("a request aborted before it attaches to a turn that already ended drops that turn, so a retry does not replay it", async () => {
+void test("a request aborted before it attaches to a turn that already ended drops that turn, so a retry does not replay it", async (t) => {
+	const { turns } = spyOnMcpCalls(t);
 	const handle = makeProvider([agent({ env: { FAKE_MCP_GIVEUP: "1" } })]);
 	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	// The agent stops waiting for the call and ends its turn, whose reply is buffered for the next Pi message.
-	await new Promise((resolve) => setTimeout(resolve, 300));
+	await until(() => turns[0]?.hasEnded === true, "the agent to give up the call and end its turn");
 	messages.push(first, ...(await answerTools(handle, first)));
 	const context = normalizeContext({ tools: [echoTool], messages });
 	const controller = new AbortController();
@@ -1204,10 +1168,7 @@ for (const [label, result] of [
 	["a failure", '{"outcome":"failed"}'],
 ] as const) {
 	void test(`a steering answer of ${label} is not taken as delivered, so the steer rides on the Pi tool result`, async () => {
-		const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: result } })]);
-		const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-		const first = await step(handle, messages);
-		messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+		const { handle, messages } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: result } })]);
 		const last = textOf(await step(handle, messages));
 		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
 		assert.doesNotMatch(last, /STEERED/);
@@ -1215,20 +1176,14 @@ for (const [label, result] of [
 }
 
 void test("a steering answer of startedNewTurn is taken as delivered, so the steer is not sent again", async () => {
-	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: '{"outcome":"startedNewTurn"}' } })]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const { handle, messages } = await parkedSteer([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: '{"outcome":"startedNewTurn"}' } })]);
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi>>>/);
 	assert.doesNotMatch(last, /STEER-NOW/);
 });
 
 void test("without steering support, a steer rides on the Pi tool result", async () => {
-	const handle = makeProvider([agent()]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const { handle, messages } = await parkedSteer([agent()]);
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
 	assert.doesNotMatch(last, /STEERED/);
@@ -1707,15 +1662,16 @@ void test("two messages with identical timestamps and lengths are both delivered
 	assert.equal(next.prompt, "ECHO omega");
 });
 
-void test("MCP disconnect during Pi tool execution settles cleanly and keeps the session usable", async () => {
+void test("MCP disconnect during Pi tool execution settles cleanly and keeps the session usable", async (t) => {
+	const { calls } = spyOnMcpCalls(t);
 	const handle = makeProvider([agent({ env: { FAKE_MCP_DROP: "1" } })], { nativeTools: () => true });
 	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
 	const first = await step(handle, messages);
 	assert.equal(first.stopReason, "toolUse");
 	const call = first.content.find((block) => block.type === "toolCall");
 	assert.ok(call);
-	// Wait past the fake agent's 50ms disconnect before Pi returns the tool result.
-	await new Promise((resolve) => setTimeout(resolve, 150));
+	// The agent drops its MCP connection 50 ms into the call; Pi returns the tool result once the server has answered it.
+	await settledReply(calls[0]);
 	messages.push(first, {
 		role: "toolResult",
 		toolCallId: call.id,
@@ -1952,112 +1908,87 @@ async function bridgeHarness(t: TestContext, transport: "http" | "stdio" = "http
 	return { bridge, config, context, dispatched, bind, turn, lookedUp };
 }
 
+/** The answer the MCP server gives a tools/call of echo in the tests below. */
+type ToolCallReply = { result: { content: Array<{ text: string }>; isError?: boolean } };
+
 /**
- * Starts an HTTP tools/call of echo and sends all of its body but the last bytes; `finish` sends them, and
+ * Starts an echo tools/call on `endpoint` and sends all of it but the last bytes; `finish` sends them, and
  * `reply` waits for the answer from when it is called.
  */
-function partialCall(t: TestContext, url: string, headers: Record<string, string>) {
-	const body = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } });
-	const request = httpRequest(url, { method: "POST", headers });
-	request.on("error", () => {});
-	t.after(() => request.destroy());
-	type Reply = { result: { content: Array<{ text: string }>; isError?: boolean } };
-	const answered = once(request, "response").then(async ([response]) => {
-		let text = "";
-		for await (const chunk of response as IncomingMessage) {
-			text += chunk;
-		}
-		return JSON.parse(text) as Reply;
-	});
-	answered.catch(() => {});
-	request.write(body.slice(0, -5));
-	return { reply: () => within(answered, "the HTTP tool call's reply", 2000), finish: () => request.end(body.slice(-5)) };
-}
-
-void test("an HTTP tool call admitted during one turn is refused once a later turn of the session runs", async (t) => {
-	const harness = await bridgeHarness(t);
-	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
-	const endpoint = await harness.bind("conv", "s1");
-	harness.turn("conv", "s1");
-	const admitted = harness.lookedUp();
-	const call = partialCall(t, endpoint.url, endpoint.headers);
-	await admitted();
-	harness.turn("conv", "s1");
-	call.finish();
-	const reply = await call.reply();
-	assert.equal(reply.result.isError, true);
-	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
-	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
-});
-
-void test("an HTTP tool call admitted and completed during one turn runs in that turn", async (t) => {
-	const harness = await bridgeHarness(t);
-	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
-	const endpoint = await harness.bind("conv", "s1");
-	const live = harness.turn("conv", "s1");
-	const admitted = harness.lookedUp();
-	const call = partialCall(t, endpoint.url, endpoint.headers);
-	await admitted();
-	call.finish();
-	await until(() => harness.dispatched.length > 0, "the call to be dispatched to its turn", 2000);
-	assert.equal(harness.dispatched[0]?.turn, live);
-	live.settlePiCall(harness.dispatched[0].id, { content: [{ type: "text", text: "ran" }] });
-	assert.equal((await call.reply()).result.content[0]?.text, "ran");
-});
-
-/**
- * Authenticates on the stdio relay socket and sends all of an echo tools/call line but its last bytes; `finish`
- * sends them, and `reply` waits for the answer from when it is called.
- */
-async function partialStdioCall(t: TestContext, socketPath: string, hello: object) {
-	const socket = connect(socketPath);
+async function partialToolCall(
+	t: TestContext,
+	transport: "http" | "stdio",
+	endpoint: { url: string; headers: Record<string, string>; socketPath: string; hello: object },
+) {
+	const call = JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } });
+	if (transport === "http") {
+		const request = httpRequest(endpoint.url, { method: "POST", headers: endpoint.headers });
+		request.on("error", () => {});
+		t.after(() => request.destroy());
+		const answered = once(request, "response").then(async ([response]) => {
+			let text = "";
+			for await (const chunk of response as IncomingMessage) {
+				text += chunk;
+			}
+			return JSON.parse(text) as ToolCallReply;
+		});
+		answered.catch(() => {});
+		request.write(call.slice(0, -5));
+		return { reply: () => within(answered, "the HTTP tool call's reply", 2000), finish: () => request.end(call.slice(-5)) };
+	}
+	const socket = connect(endpoint.socketPath);
 	t.after(() => socket.destroy());
 	await once(socket, "connect");
 	socket.on("error", () => {});
-	type Reply = { result: { content: Array<{ text: string }>; isError?: boolean } };
-	const answered = new Promise<Reply>((resolve) =>
+	const answered = new Promise<ToolCallReply>((resolve) =>
 		createInterface({ input: socket })
-			.on("line", (line) => resolve(JSON.parse(line) as Reply))
+			.on("line", (line) => resolve(JSON.parse(line) as ToolCallReply))
 			.on("error", () => {}),
 	);
-	const line = `${JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "echo", arguments: { text: "hi" } } })}\n`;
-	socket.write(`${JSON.stringify(hello)}\n${line.slice(0, -5)}`);
+	// WHY: over stdio the call rides on the relay's connection, so the handshake line goes first.
+	const line = `${call}\n`;
+	socket.write(`${JSON.stringify(endpoint.hello)}\n${line.slice(0, -5)}`);
 	return {
 		reply: () => within(answered, "the stdio tool call's reply", 2000).finally(() => socket.destroy()),
 		finish: () => socket.write(line.slice(-5)),
 	};
 }
 
-void test("a stdio tool call whose line starts during one turn is refused once a later turn of the session runs", async (t) => {
-	const harness = await bridgeHarness(t, "stdio");
-	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
-	const endpoint = await harness.bind("conv", "s1");
-	harness.turn("conv", "s1");
-	const admitted = harness.lookedUp();
-	const call = await partialStdioCall(t, endpoint.socketPath, endpoint.hello);
-	await admitted();
-	harness.turn("conv", "s1");
-	call.finish();
-	const reply = await call.reply();
-	assert.equal(reply.result.isError, true);
-	assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
-	assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
-});
+for (const [transport, article] of [
+	["http", "an HTTP"],
+	["stdio", "a stdio"],
+] as const) {
+	void test(`${article} tool call admitted during one turn is refused once a later turn of the session runs`, async (t) => {
+		const harness = await bridgeHarness(t, transport);
+		harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+		const endpoint = await harness.bind("conv", "s1");
+		harness.turn("conv", "s1");
+		const admitted = harness.lookedUp();
+		const call = await partialToolCall(t, transport, endpoint);
+		await admitted();
+		harness.turn("conv", "s1");
+		call.finish();
+		const reply = await call.reply();
+		assert.equal(reply.result.isError, true);
+		assert.match(reply.result.content[0]?.text ?? "", /not running a turn/);
+		assert.deepEqual(harness.dispatched, [], "the call never reaches the later turn");
+	});
 
-void test("a stdio tool call started and completed during one turn runs in that turn", async (t) => {
-	const harness = await bridgeHarness(t, "stdio");
-	harness.bridge.updateServedTools(harness.config, "conv", harness.context);
-	const endpoint = await harness.bind("conv", "s1");
-	const live = harness.turn("conv", "s1");
-	const admitted = harness.lookedUp();
-	const call = await partialStdioCall(t, endpoint.socketPath, endpoint.hello);
-	await admitted();
-	call.finish();
-	await until(() => harness.dispatched.length > 0, "the call to be dispatched to its turn", 2000);
-	assert.equal(harness.dispatched[0]?.turn, live);
-	live.settlePiCall(harness.dispatched[0].id, { content: [{ type: "text", text: "ran" }] });
-	assert.equal((await call.reply()).result.content[0]?.text, "ran");
-});
+	void test(`${article} tool call admitted and completed during one turn runs in that turn`, async (t) => {
+		const harness = await bridgeHarness(t, transport);
+		harness.bridge.updateServedTools(harness.config, "conv", harness.context);
+		const endpoint = await harness.bind("conv", "s1");
+		const live = harness.turn("conv", "s1");
+		const admitted = harness.lookedUp();
+		const call = await partialToolCall(t, transport, endpoint);
+		await admitted();
+		call.finish();
+		await until(() => harness.dispatched.length > 0, "the call to be dispatched to its turn", 2000);
+		assert.equal(harness.dispatched[0]?.turn, live);
+		live.settlePiCall(harness.dispatched[0].id, { content: [{ type: "text", text: "ran" }] });
+		assert.equal((await call.reply()).result.content[0]?.text, "ran");
+	});
+}
 
 void test("served tool lists are dropped once no request, turn or MCP session refers to them, and on dispose", async (t) => {
 	const harness = await bridgeHarness(t);

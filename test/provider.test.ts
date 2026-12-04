@@ -16,7 +16,7 @@ import { parseSessionUpdate } from "../src/acp.ts";
 import { createTurnStore } from "../src/live-turn.ts";
 import { PendingSteers } from "../src/session-sync.ts";
 import type { AcpClient, PromptResult } from "../src/acp-client.ts";
-import { collect, createProviderFactory, fakeAgent, firstModel, messageText, until } from "./helpers.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel, messageText, newGateDir, storedModel, until } from "./helpers.ts";
 
 const makeProvider = createProviderFactory(false);
 
@@ -781,8 +781,7 @@ void test("a refresh whose publication Pi rejects changes nothing, so a newer re
 });
 
 void test("a window a turn reports while discovery runs is the one persisted and listed", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_HOLD_SESSION_N: "2" } })]);
 	assert.ok((await lastEvent(handle, "hi"))?.type === "done", "a turn opens the conversation's session first");
 	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: 50_000 }));
@@ -1447,8 +1446,7 @@ for (const [label, log] of [
 }
 
 void test("native tools: a second request continuing the same live turn ends the first one's stream", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir } })], { nativeTools: () => true });
 	const model = firstModel(handle);
 	const options = { sessionId: "conv" };
@@ -1479,8 +1477,7 @@ void test("native tools: a second request continuing the same live turn ends the
 });
 
 void test("native tools: an older continuation resuming after a newer one attached ends itself and leaves the newer one streaming", async (t) => {
-	const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
-	t.after(() => rmSync(gateDir, { recursive: true, force: true }));
+	const gateDir = newGateDir(t);
 	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_STEERING: "1", FAKE_STEER_GATE: "1" } })], {
 		nativeTools: () => true,
 	});
@@ -1516,6 +1513,7 @@ void test("native tools: an older continuation resuming after a newer one attach
 });
 
 for (const [label, hook] of [
+	["that names another session", (payload: unknown) => ({ ...(payload as object), sessionId: "sess-1" })],
 	[
 		"whose payload serializes another session",
 		(payload: unknown) => {
@@ -1542,29 +1540,6 @@ for (const [label, hook] of [
 		assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
 	});
 }
-
-void test("an onPayload hook that names another session fails the request without sending it there", async () => {
-	const handle = makeProvider();
-	const model = firstModel(handle);
-	const history: Array<Message> = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
-	const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
-	assert.ok(own?.type === "done");
-	assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
-	const hijack = (
-		await collect(
-			handle.provider.streamSimple(model, userContext("ECHO hijack"), {
-				sessionId: "conv-b",
-				onPayload: (payload) => ({ ...(payload as object), sessionId: "sess-1" }),
-			}),
-		)
-	).at(-1);
-	assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
-	assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
-	history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
-	const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
-	assert.ok(after?.type === "done");
-	assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
-});
 
 void test("native tools: credentials in an agent tool's input are not saved in the tool call's arguments", async () => {
 	const handle = makeProvider(undefined, { nativeTools: () => true });
@@ -1781,32 +1756,20 @@ void test("discovery probes at most 12 models", async (t) => {
 	assert.ok(logs.some((message) => /probed 12 models during discovery/.test(message)), logs.join("\n"));
 });
 
-const storedModel = (id: string, contextWindow = 128_000): Model<Api> => ({
-	id,
-	name: id,
-	api: "acp",
-	provider: "acp",
-	baseUrl: "stdio://fake",
-	reasoning: false,
-	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow,
-	maxTokens: 16_384,
-});
-
 void test("Pi's newer stored catalogue replaces the one read at startup instead of being overwritten by it", async () => {
 	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], {
-		storedModels: [storedModel("fake", 50_000), storedModel("fake/old")],
+		storedModels: [storedModel("fake", { contextWindow: 50_000 }), storedModel("fake/old")],
 	});
 	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake", "fake/old"]);
-	const { context, persisted } = storeContext({ models: [storedModel("fake", 64_000), storedModel("fake/new")] });
+	const { context, persisted } = storeContext({ models: [storedModel("fake", { contextWindow: 64_000 }), storedModel("fake/new")] });
 	await handle.provider.refreshModels?.({ ...(context as object), allowNetwork: false } as never);
 	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [["fake", 64_000], ["fake/new", 128_000]]);
 	assert.deepEqual(persisted()?.models.map((model) => (model as Model<Api>).id), ["fake", "fake/new"]);
 });
+
 void test("Pi's stored catalogue resets startup windows and drops agents it no longer lists, keeping windows reported live", async () => {
 	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent", command: "/nonexistent/agent" })], {
-		storedModels: [storedModel("fake", 50_000), storedModel("fake/old", 60_000), storedModel("other", 70_000), storedModel("other/old")],
+		storedModels: [storedModel("fake", { contextWindow: 50_000 }), storedModel("fake/old", { contextWindow: 60_000 }), storedModel("other", { contextWindow: 70_000 }), storedModel("other/old")],
 	});
 	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [
 		["fake", 50_000],

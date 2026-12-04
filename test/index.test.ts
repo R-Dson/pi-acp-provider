@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
-import { fakePath } from "./helpers.ts";
+import { fakePath, storedModel, until } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -62,31 +62,16 @@ function registeredModelIds(storeText: string | undefined): Array<string> {
 	return (providers[0] as { getModels: () => Array<{ id: string }> }).getModels().map((model) => model.id);
 }
 
-/** A stored model as this provider persists it. */
-const stored = (id: string, extra: Record<string, unknown> = {}) => ({
-	id,
-	name: id,
-	api: "acp",
-	provider: "acp",
-	baseUrl: "stdio://fake",
-	reasoning: false,
-	input: ["text", "image"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 128_000,
-	maxTokens: 16_384,
-	...extra,
-});
-
 void test("the persisted acp catalogue is listed from registration", () =>
 	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
-		const store = { acp: { checkedAt: 0, models: [stored("fake"), stored("fake/fast"), stored("other/x"), { ...stored(""), id: undefined }] } };
+		const store = { acp: { checkedAt: 0, models: [storedModel("fake"), storedModel("fake/fast"), storedModel("other/x"), { ...storedModel(""), id: undefined }] } };
 		assert.deepEqual(registeredModelIds(JSON.stringify(store)), ["fake", "fake/fast"]);
 	}));
 
 void test("a stored model missing a field Pi reads is not registered", () =>
 	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
-		const { input: _input, ...noInput } = stored("fake/fast");
-		const models = [stored("fake"), noInput, stored("fake/smart", { cost: null }), stored("fake/other", { provider: "openai" }), { id: "fake/bare" }, stored("fake/kept")];
+		const { input: _input, ...noInput } = storedModel("fake/fast");
+		const models = [storedModel("fake"), noInput, storedModel("fake/smart", { cost: null }), storedModel("fake/other", { provider: "openai" }), { id: "fake/bare" }, storedModel("fake/kept")];
 		assert.deepEqual(registeredModelIds(JSON.stringify({ acp: { checkedAt: 0, models } })), ["fake", "fake/kept"]);
 	}));
 
@@ -155,9 +140,7 @@ void test("each agent gets a command that completes and runs its advertised slas
 				publish: async ({ update }: { update?: () => void }) => (update?.(), true),
 			});
 			// Commands arrive in a notification right after session/new.
-			for (let tries = 0; tries < 50 && !(await command.getArgumentCompletions("")); tries++) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
+			await until(async () => (await command.getArgumentCompletions("")) !== null, "the agent's commands to arrive", 500);
 			assert.deepEqual(await command.getArgumentCompletions("se"), [
 				{ value: "session", label: "session", description: "Session tools (info | rename)" },
 			]);
