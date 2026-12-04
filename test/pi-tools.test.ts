@@ -1196,6 +1196,8 @@ for (const [label, result] of [
 		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
 		assert.doesNotMatch(last, /STEERED/);
 	});
+	["a refusal for want of a running turn", '{"outcome":"promptRequired","reason":"noRunningTurn"}'],
+	["a failure", '{"outcome":"failed"}'],
 }
 
 void test("without steering support, a steer rides on the Pi tool result", async () => {
@@ -1206,6 +1208,16 @@ void test("without steering support, a steer rides on the Pi tool result", async
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
 	assert.doesNotMatch(last, /STEERED/);
+});
+
+void test("a steering answer of startedNewTurn is taken as delivered, so the steer is not sent again", async () => {
+	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: '{"outcome":"startedNewTurn"}' } })]);
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const last = textOf(await step(handle, messages));
+	assert.match(last, /RESULT<<<echoed hi>>>/);
+	assert.doesNotMatch(last, /STEER-NOW/);
 });
 
 void test("without steering support, a steer's image rides on the Pi tool result as an MCP image", async () => {

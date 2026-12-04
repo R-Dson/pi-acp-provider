@@ -605,10 +605,12 @@ export function parsePromptUsage(result: unknown): AcpUsage | undefined {
 }
 
 /**
- * `_session/steering` result: whether the message joined the running turn.
- * WHY: only an explicit `steered` counts; any other answer takes the fallback, since a steer wrongly
- * counted as delivered is lost while one sent again is merely repeated.
+ * `_session/steering` result: whether the agent took the message, into the running turn (`injected`)
+ * or by starting a turn with it (`startedNewTurn`).
+ * WHY: any other answer takes the fallback, since a steer wrongly counted as delivered is lost while
+ * one sent again is merely repeated.
  */
 export function parseSteerOutcome(result: unknown): "steered" | "promptRequired" {
-	return isRecord(result) && result.outcome === "steered" ? "steered" : "promptRequired";
+	const taken = isRecord(result) && (result.outcome === "injected" || result.outcome === "startedNewTurn");
+	return taken ? "steered" : "promptRequired";
 }

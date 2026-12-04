@@ -974,7 +974,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 					.then(() => gate("steer-release"))
 					.then(() => {
 						if (refusal === undefined) {
-							reply(message.id, { outcome: "steered" });
+							reply(message.id, { outcome: "injected" });
 						} else if (refusal === "error") {
 							replyError(message.id, -32_603, "fake steering failure");
 						} else {
@@ -983,7 +983,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 					});
 			} else if (running && !running.finished) {
 				steered.push(steerText);
-				reply(message.id, { outcome: "steered" });
+				reply(message.id, { outcome: "injected" });
 			} else {
 				reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });
 			}
