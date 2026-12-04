@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { autoReject, isRecord } from "./acp.ts";
+import { autoReject, errorMessage, isRecord } from "./acp.ts";
 import { isStoredModel } from "./models.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
@@ -47,15 +47,22 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
  * extensions which store its runtime uses. An SDK runtime with a custom `modelsStorePath` or an in-memory
  * store lists this catalogue until its first refresh, which replaces it wholly with that store's entries.
  */
-export function loadStoredModels(path: string): Array<Model<Api>> | undefined {
+function loadStoredModels(log: ((message: string) => void) | undefined): Array<Model<Api>> | undefined {
+	const path = join(getAgentDir(), "models-store.json");
 	let json: unknown;
 	try {
 		json = JSON.parse(readFileSync(path, "utf8"));
-	} catch {
+	} catch (error) {
+		// WHY: a first run has no store yet; one that exists but cannot be read or parsed is worth a trace.
+		if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+			log?.(`the persisted catalogue ${path} could not be read: ${errorMessage(error)}`);
+		}
 		return undefined;
 	}
 	const entry = isRecord(json) ? json[ACP_PROVIDER_ID] : undefined;
-	if (!isRecord(entry) || !Array.isArray(entry.models)) {return undefined;}
+	if (!isRecord(entry) || !Array.isArray(entry.models)) {
+		return undefined;
+	}
 	return entry.models.filter(isStoredModel);
 }
 
@@ -68,7 +75,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const handle = createAcpProvider({
 		config,
 		log,
-		storedModels: loadStoredModels(join(getAgentDir(), "models-store.json")),
+		storedModels: loadStoredModels(log),
 		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),

@@ -9,8 +9,9 @@ import type { AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
 import type { MessageWriter } from "./message-writer.ts";
 import type { McpCallResult } from "./mcp-server.ts";
-import { ACP_TOOL_NAME, compactInput, redactTitle } from "./native-tools.ts";
+import { ACP_TOOL_NAME } from "./native-tools.ts";
 import type { AcpToolArgs, AcpToolState, AwaitTool } from "./native-tools.ts";
+import { compactInput, redactTitle } from "./redact.ts";
 import { MAX_STEER_REJECTIONS, noteStreamed } from "./session-sync.ts";
 import type { PendingSteers, SyncState } from "./session-sync.ts";
 
@@ -140,7 +141,9 @@ export function piToolRef(toolName: string | undefined, title: string | undefine
 
 /** Whether a reported call names Pi's tool `name`, by a structured identity or its title. */
 function namesTool(entry: ToolEntry, name: string): boolean {
-	if (piToolRef(undefined, entry.title) === name) {return true;}
+	if (piToolRef(undefined, entry.title) === name) {
+		return true;
+	}
 	return entry.identities.some((identity) => typeof identity === "string" && PI_TOOL_NAME.exec(identity)?.[1] === name);
 }
 
@@ -150,7 +153,9 @@ function namesTool(entry: ToolEntry, name: string): boolean {
  * arguments and when no other row qualifies, since input alone (`{}`, or a row with another title) matches unrelated rows.
  */
 function plainReport(entries: ReadonlyArray<ToolEntry>, name: string, args: JsonObject): ToolEntry | undefined {
-	if (Object.keys(args).length === 0) {return undefined;}
+	if (Object.keys(args).length === 0) {
+		return undefined;
+	}
 	const plain = entries.filter((entry) => entry.identities.length === 0 && entry.title?.trim() === name && sameJson(entry.rawInput, args));
 	return plain.length === 1 ? plain[0] : undefined;
 }
@@ -303,10 +308,14 @@ export class LiveTurn {
 		continuation.done = true;
 		if (this.#continuation === continuation) {
 			let survivor = continuation.previous;
-			while (survivor?.done) {survivor = survivor.previous;}
+			while (survivor?.done) {
+				survivor = survivor.previous;
+			}
 			this.#continuation = survivor;
 		}
-		if (this.#continuation === undefined) {this.controller.abort();}
+		if (this.#continuation === undefined) {
+			this.controller.abort();
+		}
 	}
 
 	/** The `_session/steering` request a continuation has out, if any. */
@@ -327,7 +336,9 @@ export class LiveTurn {
 			try {
 				return await send();
 			} finally {
-				if (this.#steeringRequest === request) {this.#steeringRequest = undefined;}
+				if (this.#steeringRequest === request) {
+					this.#steeringRequest = undefined;
+				}
 			}
 		})();
 		request = { steers, steered };
@@ -408,7 +419,9 @@ export class LiveTurn {
 			}
 			if (entry.piOwned) {
 				entry.state = { ...entry.state, status: "completed", content: { ...emptyToolContent(), text: [`Handed to Pi as ${name}.`] } };
-			} else {entry.state.handedOff = true;}
+			} else {
+				entry.state.handedOff = true;
+			}
 			notifyWaiters(entry, true);
 		}
 		const id = `pi_${randomUUID()}`;
@@ -731,7 +744,13 @@ export class LiveTurn {
 			notifyWaiters(entry, true);
 		}
 		this.#settleAllPiCalls("The turn ended before Pi ran this tool.");
-		this.#attached?.finish(outcome);
+		if (this.#attached) {
+			this.#attached.finish(outcome);
+		} else if (this.controller.signal.aborted) {
+			// WHY: a cancelled turn is never continued, and with no request attached to report its end it would
+			// stay in the store until a later request for its key. One that ended on its own stays for that request.
+			this.#host.onFinish(this);
+		}
 	}
 }
 

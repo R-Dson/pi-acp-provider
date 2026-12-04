@@ -344,7 +344,9 @@ void test("http MCP aborts only the calls of the POST whose client went away", {
 
 /** Resolves when `signal` aborts; fails after `ms`. */
 function abortOf(signal: AbortSignal, what: string, ms = 2000): Promise<void> {
-	if (signal.aborted) {return Promise.resolve();}
+	if (signal.aborted) {
+		return Promise.resolve();
+	}
 	return new Promise((resolve, reject) => {
 		const timer = setTimeout(() => reject(new Error(`${what} was not aborted within ${ms}ms`)), ms);
 		signal.addEventListener("abort", () => (clearTimeout(timer), resolve()), { once: true });
@@ -603,8 +605,16 @@ void test("stdio MCP closes a connection whose first line is not JSON, or that s
 	assert.equal(good.replies.length, 1);
 });
 
-/** Runs the stdio relay of `entry` with its environment changed by `env`; ends its stdin once `input` is written. */
-async function runRelay(entry: { command: string; args: Array<string>; env: Array<{ name: string; value: string }> }, env: Record<string, string>, input: string) {
+/**
+ * Runs the stdio relay of `entry` with its environment changed by `env`. Unless `hangUp` is false, the agent
+ * closes its stdin once `input` is written.
+ */
+async function runRelay(
+	entry: { command: string; args: Array<string>; env: Array<{ name: string; value: string }> },
+	env: Record<string, string>,
+	input: string,
+	hangUp = true,
+) {
 	const child = spawn(entry.command, entry.args, {
 		env: { ...process.env, ...Object.fromEntries(entry.env.map((variable) => [variable.name, variable.value])), ...env },
 		stdio: ["pipe", "pipe", "pipe"],
@@ -619,22 +629,31 @@ async function runRelay(entry: { command: string; args: Array<string>; env: Arra
 	const timer = setTimeout(() => child.kill(), 5000);
 	child.stdin.write(input);
 	// WHY: wait for the reply or the exit itself; a watchdog kill ends this wait too and fails the assertion below.
-	if (input) {await Promise.race([answered, exited]);}
-	child.stdin.end();
+	if (input) {
+		await Promise.race([answered, exited]);
+	}
+	if (hangUp) {
+		child.stdin.end();
+	}
 	const [code, signal] = await exited;
 	clearTimeout(timer);
 	assert.equal(signal, null, `the relay was killed by the 5s watchdog; stderr: ${stderr}`);
 	return { code, stdout, stderr };
 }
 
-void test("the stdio relay exits non-zero with a reason when the server refuses its handshake, and 0 after a normal session", async () => {
+void test("the stdio relay exits non-zero with a reason when the server refuses its handshake, and 0 after a normal session or an early hang-up", async () => {
 	const server = await startServer();
 	const nonce = server.mint("a");
 	const entry = server.serverFor("a", "stdio", nonce);
 	assert.ok("env" in entry);
-	const refused = await runRelay(entry, { PI_MCP_TOKEN: "0".repeat(64) }, "");
+	// An agent that waits for its first reply keeps its stdin open.
+	const refused = await runRelay(entry, { PI_MCP_TOKEN: "0".repeat(64) }, "", false);
 	assert.equal(refused.code, 1);
 	assert.match(refused.stderr, /mcp-relay: .*closed the connection without answering/);
+	// An agent that closes its side before any reply (no request, or only notifications) closed the connection itself.
+	const hungUp = await runRelay(entry, {}, "");
+	assert.equal(hungUp.code, 0, hungUp.stderr);
+	assert.equal(hungUp.stderr, "", "hanging up is not reported as a refused token");
 	const served = await runRelay(entry, {}, line(listTools));
 	assert.equal(served.code, 0, served.stderr);
 	assert.equal(JSON.parse(served.stdout.trim()).result.tools[0].name, "echo");

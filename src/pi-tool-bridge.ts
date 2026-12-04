@@ -35,8 +35,14 @@ export function createPiToolBridge(deps: {
 	/** Drops the tool lists no request, live turn or MCP nonce refers to any longer. */
 	const pruneServed = (keep?: string): void => {
 		const used = new Set<string>([...[...nonces.values()].map((entry) => entry.servedKey), ...keysInUse()]);
-		if (keep !== undefined) {used.add(keep);}
-		for (const key of served.keys()) {if (!used.has(key)) {served.delete(key);}}
+		if (keep !== undefined) {
+			used.add(keep);
+		}
+		for (const key of served.keys()) {
+			if (!used.has(key)) {
+				served.delete(key);
+			}
+		}
 	};
 	/** The current turn of the session the MCP nonce is bound to, if any. */
 	const turnOfNonce = (nonce: string): LiveTurn | undefined => {

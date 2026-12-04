@@ -3,10 +3,20 @@ import assert from "node:assert/strict";
 import type { AssistantMessage, Message, StopReason, UserMessage } from "@earendil-works/pi-ai";
 import { zeroUsage } from "../src/message-writer.ts";
 import { ACP_PROVIDER_ID } from "../src/models.ts";
-import { LATE_STEER_NOTE, PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, noteStreamed, partsIn, partsInSerialized } from "../src/session-sync.ts";
-import type { PromptBuild, PromptInput, SyncState } from "../src/session-sync.ts";
-import { messageKey } from "../src/transcript.ts";
+import { isRecord } from "../src/acp.ts";
+import { LATE_STEER_NOTE, PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, noteStreamed, partsInSerialized } from "../src/session-sync.ts";
+import type { PromptBuild, PromptInput, PromptPart, SyncState } from "../src/session-sync.ts";
+import { messageKey, stableJson } from "../src/transcript.ts";
 import type { AcpContentBlock } from "../src/transcript.ts";
+
+/** `partsInSerialized` for a test that passes live blocks: each is serialized with `stableJson` first. */
+function partsIn(parts: ReadonlyArray<PromptPart>, payload: unknown): Array<PromptPart> {
+	const prompt: Array<unknown> = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
+	return partsInSerialized(
+		parts,
+		prompt.map((block) => ({ block, text: stableJson(block) })),
+	);
+}
 
 let clock = 1000;
 const user = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });

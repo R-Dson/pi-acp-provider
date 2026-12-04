@@ -143,7 +143,9 @@ function spyOnMcpCalls(t: TestContext): { turns: Array<LiveTurn>; calls: Array<S
 	const set = Map.prototype.set;
 	// WHY: `lives.set` is the only place a LiveTurn is stored, and no handle exposes it.
 	t.mock.method(Map.prototype, "set", function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
-		if (isLiveTurn(value) && !turns.includes(value)) {turns.push(value);}
+		if (isLiveTurn(value) && !turns.includes(value)) {
+			turns.push(value);
+		}
 		return set.call(this, key, value);
 	});
 	type Dispatch = (...args: Array<unknown>) => Promise<object | null>;
@@ -154,7 +156,9 @@ function spyOnMcpCalls(t: TestContext): { turns: Array<LiveTurn>; calls: Array<S
 		const reply = dispatch.apply(this, args);
 		const message = args[0] as { method?: unknown; id?: unknown };
 		const controller = (args[3] as Map<unknown, AbortController>).get(message.id);
-		if (message.method === "tools/call" && controller) {calls.push({ controller, reply });}
+		if (message.method === "tools/call" && controller) {
+			calls.push({ controller, reply });
+		}
 		return reply;
 	});
 	return { turns, calls };
@@ -232,7 +236,9 @@ for (const transport of ["stdio", "http"] as const) {
 		// A new working directory ends the session, which revokes its MCP nonce.
 		handle.resetSession(join(tmpdir(), "pi-acp-revoked"));
 		await settledReply(calls[0]);
-		for (let waited = 0; turns[0]?.hasEnded === false && waited < 2000; waited += 10) {await sleep(10);}
+		for (let waited = 0; turns[0]?.hasEnded === false && waited < 2000; waited += 10) {
+			await sleep(10);
+		}
 		assert.equal(turns[0]?.hasEnded, true, "the revoked session's turn ended");
 		assertCallsSettled(turns, calls, false);
 		assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no abort listener is left on Pi's signal");
@@ -996,7 +1002,9 @@ void test("a continuation aborted after its steering wait ends but before it att
 		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
 		const controller = new AbortController();
 		const log = (message: string): void => {
-			if (/_session\/steering failed/.test(message)) {later(ticks, () => controller.abort());}
+			if (/_session\/steering failed/.test(message)) {
+				later(ticks, () => controller.abort());
+			}
 		};
 		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_TOOL: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
 		const handle = makeProvider([agent({ env })], { log, nativeTools: () => true });
@@ -1114,7 +1122,9 @@ for (const wait of ["its own", "an older continuation's"] as const) {
 				}
 				armed = true;
 				writeFileSync(join(gateDir, "steer-release"), "");
-				for (const events of streams) {await within(events, `the continuation to end (abort ${ticks} microtasks after the wait settled)`, 5000);}
+				for (const events of streams) {
+					await within(events, `the continuation to end (abort ${ticks} microtasks after the wait settled)`, 5000);
+				}
 				assert.ok(controller.signal.aborted, `the abort fired (${ticks} microtasks)`);
 				assert.ok(!handedOverAborted, `a tool result was handed over after the signal aborted (${ticks} microtasks after the wait settled)`);
 				seen.add(handedOver);
@@ -1156,7 +1166,9 @@ void test("a continuation that saw itself superseded after a refused steer is no
 		const gateDir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
 		let abortNewer = (): void => {};
 		const log = (message: string): void => {
-			if (/_session\/steering failed/.test(message)) {later(ticks, () => abortNewer());}
+			if (/_session\/steering failed/.test(message)) {
+				later(ticks, () => abortNewer());
+			}
 		};
 		const env = { FAKE_STEERING: "1", FAKE_STEER_GATE: "1", FAKE_STEER_GATE_REFUSAL: "error", FAKE_GATE_DIR: gateDir };
 		const handle = makeProvider([agent({ env })], { log });
@@ -1173,7 +1185,9 @@ void test("a continuation that saw itself superseded after a refused steer is no
 			writeFileSync(join(gateDir, "steer-release"), "");
 			for (const [label, events] of [["older", older], ["newer", newer]] as const) {
 				const last = (await within(events, `the ${label} continuation to end (abort ${ticks} microtasks after the refusal)`, 5000)).at(-1);
-				if (last?.type !== "done") {continue;}
+				if (last?.type !== "done") {
+					continue;
+				}
 				assert.match(textOf(last.message), /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW/, `the ${label} continuation finished with the fallback (${ticks} microtasks)`);
 			}
 		} finally {
@@ -1186,6 +1200,8 @@ void test("a continuation that saw itself superseded after a refused steer is no
 for (const [label, result] of [
 	["null", "null"],
 	["an unknown shape", '{"status":"ok"}'],
+	["a refusal for want of a running turn", '{"outcome":"promptRequired","reason":"noRunningTurn"}'],
+	["a failure", '{"outcome":"failed"}'],
 ] as const) {
 	void test(`a steering answer of ${label} is not taken as delivered, so the steer rides on the Pi tool result`, async () => {
 		const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: result } })]);
@@ -1196,19 +1212,7 @@ for (const [label, result] of [
 		assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
 		assert.doesNotMatch(last, /STEERED/);
 	});
-	["a refusal for want of a running turn", '{"outcome":"promptRequired","reason":"noRunningTurn"}'],
-	["a failure", '{"outcome":"failed"}'],
 }
-
-void test("without steering support, a steer rides on the Pi tool result", async () => {
-	const handle = makeProvider([agent()]);
-	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
-	const first = await step(handle, messages);
-	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
-	const last = textOf(await step(handle, messages));
-	assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
-	assert.doesNotMatch(last, /STEERED/);
-});
 
 void test("a steering answer of startedNewTurn is taken as delivered, so the steer is not sent again", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_STEERING: "1", FAKE_STEERING_RESULT: '{"outcome":"startedNewTurn"}' } })]);
@@ -1218,6 +1222,16 @@ void test("a steering answer of startedNewTurn is taken as delivered, so the ste
 	const last = textOf(await step(handle, messages));
 	assert.match(last, /RESULT<<<echoed hi>>>/);
 	assert.doesNotMatch(last, /STEER-NOW/);
+});
+
+void test("without steering support, a steer rides on the Pi tool result", async () => {
+	const handle = makeProvider([agent()]);
+	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];
+	const first = await step(handle, messages);
+	messages.push(first, ...(await answerTools(handle, first)), user("STEER-NOW"));
+	const last = textOf(await step(handle, messages));
+	assert.match(last, /RESULT<<<echoed hi\|<user-message>[\s\S]*STEER-NOW[\s\S]*<\/user-message>>>>/);
+	assert.doesNotMatch(last, /STEERED/);
 });
 
 void test("without steering support, a steer's image rides on the Pi tool result as an MCP image", async () => {
@@ -1584,7 +1598,9 @@ for (const [label, laterReference] of [
 		};
 		const sent = await step(handle, messages, undefined, { onPayload });
 		assert.equal(sent.stopReason, "stop");
-		if (laterReference) {assert.equal(reads, 2, "the slot was read once for the prompt and once for the metadata");}
+		if (laterReference) {
+			assert.equal(reads, 2, "the slot was read once for the prompt and once for the metadata");
+		}
 		messages.push(sent, user("ECHO again"));
 		const next = await capture(handle, messages);
 		assert.match(next.prompt, /^Delivered late: [^\n]*\nECHO same\nECHO again$/, "the steer was delivered and only the user is sent again");
@@ -1948,7 +1964,9 @@ function partialCall(t: TestContext, url: string, headers: Record<string, string
 	type Reply = { result: { content: Array<{ text: string }>; isError?: boolean } };
 	const answered = once(request, "response").then(async ([response]) => {
 		let text = "";
-		for await (const chunk of response as IncomingMessage) {text += chunk;}
+		for await (const chunk of response as IncomingMessage) {
+			text += chunk;
+		}
 		return JSON.parse(text) as Reply;
 	});
 	answered.catch(() => {});

@@ -644,12 +644,12 @@ export class PiMcpServer {
 				controller.abort();
 			}
 		});
-		// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
 		// WHY: admission is taken when a request line starts, as HTTP takes it before the body uploads, so a
 		// request whose bytes span the end of one turn belongs to the turn it started in.
 		let admission: unknown;
 		readLines(
 			socket,
+			// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
 			() => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes),
 			(line) => {
 				let message: unknown;

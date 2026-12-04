@@ -198,7 +198,9 @@ void test("a replacement session that fails after its caller aborted still resta
 		agent: { env: { FAKE_IGNORE_CANCEL: "1", FAKE_FAIL_SESSION_N: "2", FAKE_FAIL_SESSION_GATE: "1", FAKE_GATE_DIR: gateDir } },
 		cancelGraceMs: 200,
 		log: (message) => {
-			if (message.includes("new session after a drain timeout failed")) {restarting = true;}
+			if (message.includes("new session after a drain timeout failed")) {
+				restarting = true;
+			}
 		},
 	});
 	const firstAgent = (await client.ensureReady()).name;

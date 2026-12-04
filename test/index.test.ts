@@ -54,7 +54,9 @@ function withSettings(settings: unknown, fn: () => void | Promise<void>) {
 
 /** The models the registered provider lists right after registration, before any refresh. */
 function registeredModelIds(storeText: string | undefined): Array<string> {
-	if (storeText !== undefined) {writeFileSync(join(process.env.PI_CODING_AGENT_DIR ?? "", "models-store.json"), storeText);}
+	if (storeText !== undefined) {
+		writeFileSync(join(process.env.PI_CODING_AGENT_DIR ?? "", "models-store.json"), storeText);
+	}
 	const { pi, providers } = makeFakePi();
 	acpExtension(pi);
 	return (providers[0] as { getModels: () => Array<{ id: string }> }).getModels().map((model) => model.id);

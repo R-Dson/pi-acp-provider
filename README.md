@@ -374,6 +374,7 @@ real agent or network is needed.
 - `src/session-sync.ts`: what each ACP session has seen, divergence checks, pending steers, and prompt building
 - `src/pi-tool-bridge.ts`: Pi tool calls from the MCP server, per-session tool wiring and nonces, and Pi tool permission checks
 - `src/native-tools.ts`: the `acp_tool` mirror tool that shows agent tool calls as Pi tool rows
+- `src/redact.ts`: redaction of credentials from tool titles and saved inputs
 - `src/config.ts`: settings, env resolution, and agent presets
 - `src/mcp-server.ts`, `src/mcp-relay.mjs`: Pi's MCP server (HTTP and stdio relay)
 - `src/transcript.ts`: Pi messages to ACP prompt blocks and history transcripts

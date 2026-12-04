@@ -66,7 +66,9 @@ export function messageText(message: AssistantMessage): string {
 export async function until(condition: () => boolean, what: string, ms = 5000): Promise<void> {
 	const deadline = Date.now() + ms;
 	while (!condition()) {
-		if (Date.now() >= deadline) {assert.fail(`timed out after ${ms}ms waiting for ${what}`);}
+		if (Date.now() >= deadline) {
+			assert.fail(`timed out after ${ms}ms waiting for ${what}`);
+		}
 		await new Promise((resolve) => setTimeout(resolve, 10));
 	}
 }

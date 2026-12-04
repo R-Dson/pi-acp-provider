@@ -99,19 +99,21 @@ export function parseModelId(id: string, agents: ReadonlyMap<string, AcpAgentCon
 }
 
 /** Whether `longer` is `shorter` with one or more whole leading provider prefixes added. */
-const extends_ = (longer: string, shorter: string): boolean => longer.endsWith(`/${shorter}`);
+const addsPrefix = (longer: string, shorter: string): boolean => longer.endsWith(`/${shorter}`);
 
 /**
  * The offered model `modelId` names: an exact match, else the only choice that is `modelId` with whole
  * leading `/` segments added or removed (`m`, `vendor/m` and `proxy/vendor/m`; never `a/m` for `b/m`).
  * Undefined when none or several qualify.
  */
-export function resolveModelChoice(select: AcpSelect, modelId: string): string | undefined {
-	if (select.choices.some((choice) => choice.value === modelId)) {return modelId;}
+function resolveModelChoice(select: AcpSelect, modelId: string): string | undefined {
+	if (select.choices.some((choice) => choice.value === modelId)) {
+		return modelId;
+	}
 	// WHY: agents rename models by adding or dropping a provider prefix between releases, which would
 	// otherwise strand a persisted Pi model id. A match may only add or drop prefixes, never replace one,
 	// so it cannot change the upstream provider; when several qualify, guessing one could, so that fails.
-	const matches = select.choices.filter((choice) => extends_(choice.value, modelId) || extends_(modelId, choice.value));
+	const matches = select.choices.filter((choice) => addsPrefix(choice.value, modelId) || addsPrefix(modelId, choice.value));
 	return matches.length === 1 ? matches[0]?.value : undefined;
 }
 
@@ -120,7 +122,9 @@ export function resolveModelChoice(select: AcpSelect, modelId: string): string |
  * WHY: Pi reads these before any refresh can fix the list, so a record missing one is skipped.
  */
 export function isStoredModel(model: unknown): model is Model<Api> {
-	if (!isRecord(model)) {return false;}
+	if (!isRecord(model)) {
+		return false;
+	}
 	const strings = ["id", "name", "api", "baseUrl"].every((key) => typeof model[key] === "string");
 	const numbers = ["contextWindow", "maxTokens"].every((key) => typeof model[key] === "number" && Number.isFinite(model[key]));
 	const cost = model.cost;
@@ -135,7 +139,7 @@ class ReportedWindows extends Map<string, number> {
 	readonly seeded = new Set<string>();
 
 	override set(id: string, window: number): this {
-		this.seeded?.delete(id);
+		this.seeded.delete(id);
 		return super.set(id, window);
 	}
 
@@ -187,47 +191,74 @@ export function createModelCatalog({
 		(stage.dropSeeded && reportedWindows.seeded.has(id) ? undefined : reportedWindows.get(id)) ?? stage.windows.get(id);
 	function install(stage: CatalogueStage): void {
 		if (stage.dropSeeded) {
-			for (const id of reportedWindows.seeded) {reportedWindows.delete(id);}
+			for (const id of reportedWindows.seeded) {
+				reportedWindows.delete(id);
+			}
 			reportedWindows.seeded.clear();
 		}
-		for (const [id, window] of stage.windows) {if (!reportedWindows.has(id)) {reportedWindows.set(id, window);}}
+		for (const [id, window] of stage.windows) {
+			if (!reportedWindows.has(id)) {
+				reportedWindows.set(id, window);
+			}
+		}
 		discovered.clear();
-		for (const [owner, list] of stage.discovered) {discovered.set(owner, list);}
+		for (const [owner, list] of stage.discovered) {
+			discovered.set(owner, list);
+		}
 		provisional.clear();
-		for (const owner of stage.provisional) {provisional.add(owner);}
+		for (const owner of stage.provisional) {
+			provisional.add(owner);
+		}
 	}
 
 	/** Stages persisted models for agents not yet discovered in this process (or only from the startup copy). */
 	function restore(storedModels: ReadonlyArray<unknown>, stage: CatalogueStage, startup = false): void {
 		// Windows a turn reported since startup are not in `seeded`, so they stay.
-		if (!startup) {stage.dropSeeded = true;}
+		if (!startup) {
+			stage.dropSeeded = true;
+		}
 		const restored = new Map<string, Array<Model<Api>>>();
 		for (const model of storedModels) {
 			// WHY: Pi lists these records as they are, so one missing a field Pi reads (`input`) would crash listing.
-			if (!isStoredModel(model)) {continue;}
+			if (!isStoredModel(model)) {
+				continue;
+			}
 			const owner = parseModelId(model.id, agents)?.agent.id;
-			if (!owner) {continue;}
-			const stored: unknown = model.contextWindow;
-			const window = typeof stored === "number" && Number.isSafeInteger(stored) && stored > 0 ? stored : DEFAULT_CONTEXT_WINDOW;
+			if (!owner) {
+				continue;
+			}
+			const window = Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0 ? model.contextWindow : DEFAULT_CONTEXT_WINDOW;
 			// WHY: the persisted catalogue holds only windows this provider published, so a non-default one was
 			// reported by the agent earlier and must survive the rediscovery below, which starts from the default.
 			if (window !== DEFAULT_CONTEXT_WINDOW && stagedWindow(stage, model.id) === undefined) {
-				if (startup) {reportedWindows.seed(model.id, window);}
-				else {stage.windows.set(model.id, window);}
+				if (startup) {
+					reportedWindows.seed(model.id, window);
+				} else {
+					stage.windows.set(model.id, window);
+				}
 			}
-			if (stage.discovered.has(owner) && !(!startup && stage.provisional.has(owner))) {continue;}
+			if (stage.discovered.has(owner) && (startup || !stage.provisional.has(owner))) {
+				continue;
+			}
 			const list = restored.get(owner) ?? [];
 			list.push({ ...model, contextWindow: window });
 			restored.set(owner, list);
 		}
 		for (const [owner, list] of restored) {
 			stage.discovered.set(owner, list);
-			if (startup) {stage.provisional.add(owner);}
-			else {stage.provisional.delete(owner);}
+			if (startup) {
+				stage.provisional.add(owner);
+			} else {
+				stage.provisional.delete(owner);
+			}
 		}
-		if (startup) {return;}
+		if (startup) {
+			return;
+		}
 		// Agents the newer catalogue no longer lists fall back to their default model until discovered.
-		for (const owner of stage.provisional) {stage.discovered.delete(owner);}
+		for (const owner of stage.provisional) {
+			stage.discovered.delete(owner);
+		}
 		stage.provisional.clear();
 	}
 	if (storedModels) {
@@ -269,7 +300,9 @@ export function createModelCatalog({
 				const offered = select.choices.map((choice) => choice.value).join(", ");
 				throw new Error(`${agent.name} does not offer model '${modelId}'. Available: ${offered || "none"}.`);
 			}
-			if (chosenModel !== modelId) {log?.(`${agent.id}: model '${modelId}' is offered as '${chosenModel}'; using it`);}
+			if (chosenModel !== modelId) {
+				log?.(`${agent.id}: model '${modelId}' is offered as '${chosenModel}'; using it`);
+			}
 		}
 		// The bare `acp/<agent id>` model means the model the session started with.
 		const wantedModel = chosenModel ?? acp.initialModel(sessionId);
@@ -303,13 +336,17 @@ export function createModelCatalog({
 		// WHY: an agent's reasoning levels can differ per model (or be absent), so each model is visited once
 		// to read its own `thought_level`; a single model needs no switch.
 		const perModel = new Map<string, AcpSelect | undefined>();
-		if (startModel !== undefined) {perModel.set(startModel, startThought);}
+		if (startModel !== undefined) {
+			perModel.set(startModel, startThought);
+		}
 		let currentModel = startModel;
 		if (choices.length > 1) {
 			let probes = 0;
 			for (const choice of choices) {
 				// Covers the starting model, read before any switch, so the session is never switched to its current model.
-				if (perModel.has(choice.value)) {continue;}
+				if (perModel.has(choice.value)) {
+					continue;
+				}
 				if (probes++ === MAX_PROBED_MODELS) {
 					log?.(`${agent.id}: probed ${MAX_PROBED_MODELS} models during discovery; the rest take the default model's levels`);
 					break;

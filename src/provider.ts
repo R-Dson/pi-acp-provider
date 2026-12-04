@@ -44,12 +44,12 @@ import type { MessageWriter } from "./message-writer.ts";
 import { ACP_PROVIDER_ID, createModelCatalog, parseModelId } from "./models.ts";
 import type { McpCallResult, McpContent } from "./mcp-server.ts";
 import type { AwaitTool } from "./native-tools.ts";
-import { PendingSteers, buildPromptBlocks, createKeyCache, diverged, keepConfirmed, newSyncState, partsInSerialized, requestUsers, tailStart } from "./session-sync.ts";
-import type { KeyOf, PromptPart, SyncState } from "./session-sync.ts";
+import { PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, partsInSerialized, requestUsers, tailStart } from "./session-sync.ts";
+import type { PromptPart, SentBlock, SyncState } from "./session-sync.ts";
 import { createTurnStore } from "./live-turn.ts";
 import type { Continuation, LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
-import { conversation, tagged, transcriptOf, userBlocks } from "./transcript.ts";
+import { conversation, messageKey, tagged, transcriptOf, userBlocks } from "./transcript.ts";
 import type { AcpContentBlock } from "./transcript.ts";
 
 export { piToolRef } from "./live-turn.ts";
@@ -108,7 +108,7 @@ function toMcpResult(message: ToolResultMessage): McpCallResult {
 }
 
 /** The hook payload's serialized form and what each sent block was serialized from. */
-type SerializedPayload = { wire: unknown; prompt: Array<{ block: unknown; text: string | undefined }> };
+type SerializedPayload = { wire: unknown; prompt: Array<SentBlock> };
 
 /**
  * A hook's payload as the agent gets it, serialized exactly once, with the value each sent prompt block was
@@ -121,13 +121,17 @@ function serializePayload(hooked: unknown): SerializedPayload {
 	let promptArray: unknown;
 	const sources = new Map<number, unknown>();
 	const json = JSON.stringify(hooked, function (this: unknown, key: string, value: unknown) {
-		if (key === "" && root === undefined) {root = value;}
-		else if (this === root && key === "prompt" && Array.isArray(value)) {promptArray = value;}
-		// WARN: `value`, never `this[key]`: a getter can answer a second read with another object. A block with a
-		// `toJSON` arrives here as its result, matches none of the prompt's own blocks, and is counted by value.
-		// Only the first visit of an index is the prompt's own: the array is serialized as `prompt` before any
-		// later reference to it (from metadata), whose reads may answer differently.
-		else if (this === promptArray && promptArray !== undefined && !sources.has(Number(key))) {sources.set(Number(key), value);}
+		if (key === "" && root === undefined) {
+			root = value;
+		} else if (this === root && key === "prompt" && Array.isArray(value)) {
+			promptArray = value;
+		} else if (this === promptArray && promptArray !== undefined && !sources.has(Number(key))) {
+			// WARN: `value`, never `this[key]`: a getter can answer a second read with another object. A block with a
+			// `toJSON` arrives here as its result, matches none of the prompt's own blocks, and is counted by value.
+			// Only the first visit of an index is the prompt's own: the array is serialized as `prompt` before any
+			// later reference to it (from metadata), whose reads may answer differently.
+			sources.set(Number(key), value);
+		}
 		return value;
 	});
 	const wire: unknown = JSON.parse(json ?? "null");
@@ -251,9 +255,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		messages: ReadonlyArray<Message>;
 		systemPrompt: string;
 		signal: AbortSignal;
-		keyOf: KeyOf;
 	}): Promise<{ sessionId: string; instance: SessionInstance | undefined; state: SyncState; info: AcpAgentInfo }> {
-		const { agent, acp, key, conversationId, modelId, model, streamOptions, messages, systemPrompt, signal, keyOf } = request;
+		const { agent, acp, key, conversationId, modelId, model, streamOptions, messages, systemPrompt, signal } = request;
 		const server = await mcpServer(agent);
 		signal.throwIfAborted();
 		let promptInSession = false;
@@ -263,7 +266,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		// WHY: the client keeps a used session whatever its key, so one opened while Pi's MCP server was
 		// down would never gain Pi's tools; a new session seeded from Pi's history does.
 		const rewired = acp.sessionSetupKey(sessionId) !== setup.key;
-		if (rewired || (known && diverged(known, messages, keyOf))) {
+		if (rewired || (known && diverged(known, messages))) {
 			log?.(
 				rewired
 					? `${agent.id}: session ${sessionId} lacks Pi's tool wiring (${setup.key}); starting a new session`
@@ -277,7 +280,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		}
 		const state = known ?? newSyncState(promptInSession ? systemPrompt : "");
 		sync.set(turnKey(agent.id, sessionId), state);
-		keepConfirmed(state, messages, keyOf);
+		keepConfirmed(state, messages);
 		const info = acp.info ?? (await acp.ensureReady(signal));
 		const instance = acp.instance(sessionId);
 		await applySettings(acp, agent, sessionId, modelId, model, streamOptions, signal, instance);
@@ -329,15 +332,12 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 
 		const messages = conversation(context.messages);
 		const tail = messages.slice(tailStart(messages));
-		const keyOf = createKeyCache();
 		const live = turns.get(key);
 		if (live && !live.controller.signal.aborted && tail.some((candidate) => candidate.role === "toolResult" && live.ownsToolCall(candidate.toolCallId))) {
-			// WHY: claimed before the steering await, so an older request that resumes after a newer one
-			// attached ends itself instead of displacing the newer writer.
 			const continuation = live.beginContinuation();
 			syncOf(live)?.ownStamps.add(message.timestamp);
 			stream.push({ type: "start", partial: message });
-			const aborted = await continueTurn(live, tail, continuation, keyOf, signal);
+			const aborted = await continueTurn(live, tail, continuation, signal);
 			if (aborted) {
 				live.abortContinuation(continuation);
 				// WHY: an aborted request never attaches: attaching would first stream the events buffered while Pi
@@ -372,7 +372,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const systemPrompt = getCurrentSystemPrompt(context.messages);
 		let opened: Awaited<ReturnType<typeof openSession>>;
 		try {
-			opened = await openSession({ agent, acp, key, conversationId, modelId: target.modelId, model, streamOptions, messages, systemPrompt, signal: setupSignal, keyOf });
+			opened = await openSession({ agent, acp, key, conversationId, modelId: target.modelId, model, streamOptions, messages, systemPrompt, signal: setupSignal });
 			// WHY: the request can be superseded while this await resumes, after openSession's own check; it
 			// must then end before it prunes pending steers or starts the stream.
 			setupSignal.throwIfAborted();
@@ -387,12 +387,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			systemPrompt,
 			state,
 			messages,
-			held: pendingSteers.recover(key, messages, state, keyOf),
+			held: pendingSteers.recover(key, messages, state),
 			images: info.capabilities.image,
 			replyTimestamp: message.timestamp,
 			steers: pendingSteers,
 			owner: key,
-			keyOf,
 		});
 		if (!prompt) {
 			turns.releaseClaim(key, claim);
@@ -456,7 +455,6 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		turn: LiveTurn,
 		tail: ReadonlyArray<Message>,
 		continuation: Continuation,
-		keyOf: KeyOf,
 		signal: AbortSignal | undefined,
 	): Promise<boolean> {
 		const state = syncOf(turn);
@@ -490,17 +488,19 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			if (!isNewest()) {
 				return stop(false);
 			}
-			const inTail = new Set(tail.map(keyOf));
-			if (!steered) {refused = out.steers.filter((steer) => inTail.has(keyOf(steer)) && !state?.delivered.has(keyOf(steer)));}
+			const inTail = new Set(tail.map(messageKey));
+			if (!steered) {
+				refused = out.steers.filter((steer) => inTail.has(messageKey(steer)) && !state?.delivered.has(messageKey(steer)));
+			}
 		}
 		const steers = [
 			...refused,
 			...tail.filter(
 				(candidate): candidate is UserMessage =>
-					candidate.role === "user" && !state?.delivered.has(keyOf(candidate)) && !pendingSteers.has(turn.key, keyOf(candidate)),
+					candidate.role === "user" && !state?.delivered.has(messageKey(candidate)) && !pendingSteers.has(turn.key, messageKey(candidate)),
 			),
 		];
-		const steerKeys = steers.map(keyOf);
+		const steerKeys = steers.map(messageKey);
 		const image = turn.acp.info?.capabilities.image === true;
 		const steerBlocks = steers.flatMap((steer) => userBlocks(steer, image));
 		// Nothing to steer with counts as delivered: the results below go out on their own.
@@ -518,7 +518,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			const request = turn.startSteeringRequest(steers, async () => {
 				const delivered = await steerOnce(turn, steerBlocks);
 				if (delivered) {
-					pendingSteers.deliver(turn.key, state, steerKeys);
+					deliver();
 				}
 				return delivered;
 			});

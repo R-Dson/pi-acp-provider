@@ -53,15 +53,12 @@ export function readLines(
 	const active = options.active ?? (() => true);
 	let pending: Array<Buffer> = [];
 	let pendingBytes = 0;
-	/** Whether `onStart` ran for the line being assembled. */
-	let started = false;
 	const take = (): string => {
 		// A lone chunk is decoded in place; copying it would cost a second buffer per line.
 		const only = pending.length === 1 ? pending.at(0) : undefined;
 		const raw = only ?? Buffer.concat(pending);
 		pending = [];
 		pendingBytes = 0;
-		started = false;
 		return (raw.at(-1) === 0x0d ? raw.subarray(0, -1) : raw).toString("utf8");
 	};
 	stream.on("data", (chunk: Buffer) => {
@@ -69,8 +66,7 @@ export function readLines(
 		while (active()) {
 			const newline = chunk.indexOf(0x0a, start);
 			const end = newline === -1 ? chunk.length : newline;
-			if (!started && end > start) {
-				started = true;
+			if (pendingBytes === 0 && end > start) {
 				options.onStart?.();
 			}
 			pendingBytes += end - start;
@@ -78,7 +74,6 @@ export function readLines(
 			if (pendingBytes > cap) {
 				pending = [];
 				pendingBytes = 0;
-				started = false;
 				return onOverflow(cap);
 			}
 			pending.push(chunk.subarray(start, end));

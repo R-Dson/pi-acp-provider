@@ -163,7 +163,9 @@ async function gate(name, ms = 10_000) {
 	const path = `${process.env.FAKE_GATE_DIR}/${name}`;
 	const deadline = Date.now() + ms;
 	while (Date.now() < deadline) {
-		if (existsSync(path)) {return true;}
+		if (existsSync(path)) {
+			return true;
+		}
 		await sleep(10);
 	}
 	return existsSync(path);
@@ -176,7 +178,9 @@ const MODEL_THOUGHTS = process.env.FAKE_MODEL_THOUGHTS ? JSON.parse(process.env.
 const sessionSettings = new Map();
 const settingsOf = (sessionId) => {
 	let settings = sessionSettings.get(sessionId);
-	if (!settings) {sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" }));}
+	if (!settings) {
+		sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" }));
+	}
 	return settings;
 };
 const thoughtLevels = (settings) => (MODEL_THOUGHTS ? MODEL_THOUGHTS[settings.model] : ["none", "low", "medium", "high"]);
