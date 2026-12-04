@@ -45,11 +45,25 @@ export function stableJson(value: unknown): string {
 	}
 }
 
-/** A collision-resistant identity of a message: role, timestamp and a digest of its content. */
+/**
+ * WHY: every request keys the whole history several times, and a digest of pasted images is costly.
+ * WARN: a message is keyed once; Pi's context holds finished messages, which it does not change.
+ */
+const keys = new WeakMap<Message, string>();
+
+/**
+ * A collision-resistant identity of a message: role, timestamp and a digest of its content.
+ * WHY: Pi messages carry no id; a rebuilt copy of a message must match it, and two messages that differ
+ * only in text must not, or an undelivered user message counts as delivered.
+ */
 export function messageKey(message: Message): string {
-	const timestamp = "timestamp" in message ? message.timestamp : 0;
-	const digest = createHash("sha256").update(stableJson(message.content)).digest("base64").slice(0, 22);
-	return `${message.role}:${timestamp}:${digest}`;
+	let key = keys.get(message);
+	if (key === undefined) {
+		const timestamp = "timestamp" in message ? message.timestamp : 0;
+		const digest = createHash("sha256").update(stableJson(message.content)).digest("base64url");
+		keys.set(message, (key = `${message.role}:${timestamp}:${digest}`));
+	}
+	return key;
 }
 
 /** User content as ACP blocks; images become a note when the agent cannot take them. */

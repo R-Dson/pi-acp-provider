@@ -21,6 +21,29 @@
  *   - "UNFINALIZED" abandoned: announces a tool call and ends the turn without a final status
  *   - "FAILBETWEEN" completes a first tool call then fails the turn with an RPC error
  *   - "ENRICH"      sends a sparse second tool call, then enriches its metadata while the first runs
+ *   - "TWOTOOLS"    reports two pending tool calls "o1" and "o2", completes o2 ("b-out") before o1
+ *                   ("a-out"), then replies "both done"
+ *   - "SECRETINPUT" gives tool call "t1" a rawInput holding a bearer token, a cookie header, a token= query,
+ *                   a Digest Authorization header with escaped quotes, a quoted password with spaces and
+ *                   an escaped quote, and an API_KEY env value, and titles it with the bearer-token command
+ *   - "SECRETPEM:<case>"  titles tool call "t1" with a multi-line quoted credential and gives it the same
+ *                   command as rawInput; <case> is pem (a heredoc writing a private key), cookie (a key whose
+ *                   body holds a Cookie line), header (a quoted Authorization header over two lines), typo
+ *                   (an unclosed password quote before an unclosed key), closed (the same, the key closed),
+ *                   mixed (an unclosed double quote before a single-quoted key holding a double quote) or
+ *                   scheme (a bare password=Bearer <token> argument), adjacent (password=Basic with no
+ *                   token, followed by a quoted --token argument), spaced (password=Basic followed by
+ *                   api_key= and a quoted two-line value), hyphen (a Bearer token starting with '-') ,
+ *                   shell (password=Bearer <token> closed by a shell quote), padded (password=Bearer with
+ *                   a token ending in "token=") or standalone (a bare Bearer before api_key= and a quoted
+ *                   two-line value), emptycookie (password= with no value before a Cookie line whose
+ *                   quoted value spans two lines) or emptybasic (password= with no value before an
+ *                   Authorization: Basic line)
+ *   - "LONGTITLE"   titles tool call "t1" with a 20,005-character command line
+ *   - "HOLD"        holds tool call "t1" in progress until the file FAKE_GATE_DIR/release exists
+ *                   (up to 10s; past that the reply starts "HOLD-TIMEOUT"), then goes on as usual
+ *   - "UNFINISHED"  reports tool call "u1" in progress with output "building...", and after 200ms
+ *                   replies "gave up waiting" and ends the turn without finishing u1
  *   - "USAGE"       sends usage_update (used 1234, size 200000) and a summed prompt `usage`
  *     FAKE_USAGE_SIZE=<raw JSON number> sends that literal as the size instead (e.g. 1e999)
  *   - "LONGLOOP"    like USAGE, but a many-call turn whose summed cacheRead is far past the
@@ -32,6 +55,11 @@
  *     FAKE_DEFAULT_MODEL=<id>  the model new sessions start on (default "fast")
  *     FAKE_THOUGHT_CATEGORY=<c>  category of the reasoning option (default "thought_level")
  *     FAKE_SETTING_DELAY=<ms>  applies and answers each session/set_config_option after <ms>
+ *     FAKE_MODEL_THOUGHTS=<json>  {"<model id>": ["<level>", ...] | null, ...}: offers exactly these
+ *                   models, each with its own reasoning levels (null: no reasoning option)
+ *     FAKE_FAIL_MODEL=<id>  rejects switching to that model
+ *     FAKE_SETTINGS_LOG=<file>  appends "<configId>=<value>" per session/set_config_option
+ *     FAKE_SETTINGS_APPLIED_LOG=<file>  appends "<configId>=<value>" once each change is applied
  *   - "/context"    (whole prompt) answers like an agent slash command
  *   - FAKE_PROTOCOL=n answers initialize with protocol version n
  *   - FAKE_AUTH=1   session/new fails with auth_required until `authenticate`
@@ -60,6 +88,14 @@
  *   - FAKE_MCP_CANCEL=1  cancels that MCP call after 50ms (`notifications/cancelled`) and ends the
  *                   turn with "AGENT-WENT-ON CALL<<<what the call returned>>>"
  *   - FAKE_MCP_GIVEUP=1  ends the turn after 50ms without waiting for the call
+ *   - FAKE_MCP_DISCONNECT=1  once FAKE_GATE_DIR/disconnect exists, closes the MCP connection of that
+ *                   call (stdio: the relay exits; http: the request is aborted), and once
+ *                   FAKE_GATE_DIR/release exists ends the turn with "DISCONNECTED CALL<<<...>>>", or with
+ *                   "DISCONNECTED STILL-PENDING" when the call had not settled 1s after the disconnect
+ *                   ("GATE-TIMEOUT" when a gate file never came)
+ *   - "WATCHTOOLS"  lists the session's Pi tools over one stdio MCP connection kept across prompts;
+ *                   a later WATCHTOOLS first waits (up to 2s) for notifications/tools/list_changed.
+ *                   Replies "LISTCHANGED<<<notification methods>>> TOOLS<<<names>>>"
  *   - FAKE_CANCEL_LAG=<ms>  after session/cancel, sends a chunk "LATE-CHUNK", a command list
  *                   with only "late", a permission request and an MCP echo call, waits <ms>, then answers `cancelled`; the next
  *                   ECHO adds "LAG<<<permission=<outcome>;mcp=<rejected|accepted:...|none>>>>"
@@ -71,8 +107,11 @@
  *   - "IGNORE-CANCEL"  in a prompt: that prompt alone behaves as under FAKE_IGNORE_CANCEL
  *   - "BADSESSIONPERM"  asks two permission requests, one without a sessionId and one with a
  *                   numeric one, and replies "BADPERM<<<missing=<outcome>;number=<outcome>>>>"
- *   - FAKE_FAIL_SESSION_N=<n>  the nth session/new of this process fails with an internal error,
- *                   after FAKE_FAIL_SESSION_DELAY=<ms> (default 0)
+ *   - FAKE_FAIL_SESSION_N=<n>  the nth session/new of this process fails with an internal error;
+ *                   with FAKE_FAIL_SESSION_GATE=1 it first creates FAKE_GATE_DIR/session-new-failing,
+ *                   then fails once FAKE_GATE_DIR/fail-session exists
+ *   - FAKE_HOLD_SESSION_N=<n>  the nth session/new of this process creates FAKE_GATE_DIR/session-new-held
+ *                   and is answered once FAKE_GATE_DIR/session-new-release exists
  *   - FAKE_FAIL_PROMPT_N=<n>[,<n>...]  the nth session/prompt of this process (counting every
  *                   prompt, on any session) gets a one-shot internal RPC error instead of running
  *   - FAKE_ORPHAN=<file>  at start, spawns a child in the agent's process group that ignores
@@ -80,10 +119,19 @@
  *   - FAKE_MCP_HTTP=1    advertises HTTP MCP support
  *   - FAKE_SYSPROMPT=1   advertises sessionCapabilities.systemPrompt
  *   - FAKE_STEERING=1    advertises and accepts `_session/steering`
+ *     FAKE_STEERING_RESULT=<json>  answers a steer of a running turn with that result instead,
+ *                   without taking the steer
+ *     FAKE_STEER_GATE=1  on a steer of a running turn, creates FAKE_GATE_DIR/steer-arrived and holds
+ *                   the answer until FAKE_GATE_DIR/steer-release exists
+ *     FAKE_STEER_GATE_REFUSAL=error|<json>  with FAKE_STEER_GATE, does not take the steer and, once
+ *                   released, answers with an RPC error or that result instead
+ *     FAKE_STEER_GATE_TOOL=1  with FAKE_STEER_GATE, first reports its own tool call "g1" in progress
+ *                   and waits 100ms before creating steer-arrived, so the provider has it buffered
  */
 
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 
 if (process.env.FAKE_ORPHAN) {
 	const script = `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(process.env.FAKE_ORPHAN)}, String(process.pid)); setInterval(() => {}, 1000);`;
@@ -110,32 +158,65 @@ const update = (sessionId, sessionUpdate) =>
 	emit({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: sessionUpdate } });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Waits until the test creates FAKE_GATE_DIR/<name>; false after `ms` without it. */
+async function gate(name, ms = 10_000) {
+	const path = `${process.env.FAKE_GATE_DIR}/${name}`;
+	const deadline = Date.now() + ms;
+	while (Date.now() < deadline) {
+		if (existsSync(path)) {
+			return true;
+		}
+		await sleep(10);
+	}
+	return existsSync(path);
+}
+
 const MODELS = process.env.FAKE_MODELS;
-const settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" };
-const configOptions = () => [
-	{
-		id: "model",
-		name: "Model",
-		category: "model",
-		type: "select",
-		currentValue: settings.model,
-		options: [
-			{ group: "main", name: "Main", options: [{ value: "fast", name: "Fast" }] },
-			{ value: "smart", name: "Smart", description: "Slow but clever" },
-		],
-	},
-	{
-		id: "effort",
-		name: "Reasoning",
-		category: process.env.FAKE_THOUGHT_CATEGORY ?? "thought_level",
-		type: "select",
-		currentValue: settings.thought,
-		options: ["none", "low", "medium", "high"].map((value) => ({ value, name: value })),
-	},
-];
-const sessionExtras = () =>
+/** FAKE_MODEL_THOUGHTS: each model's reasoning levels (null: none). */
+const MODEL_THOUGHTS = process.env.FAKE_MODEL_THOUGHTS ? JSON.parse(process.env.FAKE_MODEL_THOUGHTS) : undefined;
+/** Each session's model and reasoning level, as a real agent keeps them per session. */
+const sessionSettings = new Map();
+const settingsOf = (sessionId) => {
+	let settings = sessionSettings.get(sessionId);
+	if (!settings) {
+		sessionSettings.set(sessionId, (settings = { model: process.env.FAKE_DEFAULT_MODEL ?? "fast", thought: "medium" }));
+	}
+	return settings;
+};
+const thoughtLevels = (settings) => (MODEL_THOUGHTS ? MODEL_THOUGHTS[settings.model] : ["none", "low", "medium", "high"]);
+const configOptions = (settings) => {
+	const levels = thoughtLevels(settings);
+	return [
+		{
+			id: "model",
+			name: "Model",
+			category: "model",
+			type: "select",
+			currentValue: settings.model,
+			options: MODEL_THOUGHTS
+				? Object.keys(MODEL_THOUGHTS).map((value) => ({ value, name: value[0].toUpperCase() + value.slice(1) }))
+				: [
+						{ group: "main", name: "Main", options: [{ value: "fast", name: "Fast" }] },
+						{ value: "smart", name: "Smart", description: "Slow but clever" },
+					],
+		},
+		...(levels
+			? [
+					{
+						id: "effort",
+						name: "Reasoning",
+						category: process.env.FAKE_THOUGHT_CATEGORY ?? "thought_level",
+						type: "select",
+						currentValue: levels.includes(settings.thought) ? settings.thought : levels[0],
+						options: levels.map((value) => ({ value, name: value })),
+					},
+				]
+			: []),
+	];
+};
+const sessionExtras = (settings) =>
 	MODELS === "config"
-		? { configOptions: configOptions() }
+		? { configOptions: configOptions(settings) }
 		: MODELS === "legacy"
 			? { models: { currentModelId: settings.model, availableModels: [{ modelId: "fast", name: "Fast" }, { modelId: "smart", name: "Smart" }] } }
 			: {};
@@ -156,9 +237,11 @@ let lagReport = null;
 let cancelledPermission = null;
 /** The last MCPCALL's tools/call answer and its prompt's session/cancel, reported by a CALLREPORT ECHO. */
 let lastCall = null;
-	const sessionParams = new Map();
-	const sessionMcp = new Map();
-	const steered = [];
+const sessionParams = new Map();
+const sessionMcp = new Map();
+const steered = [];
+/** WATCHTOOLS: each session's MCP connection kept across prompts, with the next request id. */
+const watchers = new Map();
 
 /**
  * A tiny MCP client for one ACP McpServer entry: `request` resolves with the JSON-RPC response,
@@ -174,6 +257,7 @@ async function openMcp(server) {
 		}
 		let mcpSession = null;
 		const activeFetches = new Set();
+		const connection = new AbortController();
 		const post = async (body) => {
 			const controller = new AbortController();
 			activeFetches.add(controller);
@@ -182,7 +266,7 @@ async function openMcp(server) {
 					method: "POST",
 					headers: mcpSession ? { ...headers, "mcp-session-id": mcpSession } : headers,
 					body: JSON.stringify(body),
-					signal: controller.signal,
+					signal: AbortSignal.any([controller.signal, connection.signal]),
 				});
 				mcpSession = response.headers.get("mcp-session-id") ?? mcpSession;
 				if (response.status === 202) {
@@ -208,6 +292,7 @@ async function openMcp(server) {
 				}
 				activeFetches.clear();
 			},
+			disconnect: () => connection.abort(),
 		};
 	} else {
 		const env = { ...process.env };
@@ -251,6 +336,7 @@ async function openMcp(server) {
 						}),
 			notify: (method, params) => write({ jsonrpc: "2.0", method, params }),
 			close: () => child.kill(),
+			disconnect: () => child.kill(),
 		};
 	}
 	await client.request(1, "initialize", init);
@@ -463,6 +549,23 @@ async function handlePrompt(message) {
 		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MCPLIST<<<names=${names};changed=${changed}>>>` } });
 		return turn.finish("end_turn");
 	}
+	if (text.includes("WATCHTOOLS")) {
+		const server = (sessionParams.get(sessionId)?.mcpServers ?? []).find((entry) => entry.name === "pi");
+		let watcher = watchers.get(sessionId);
+		if (!watcher && server) {
+			watcher = { client: await openMcp(server), nextId: 10 };
+			watchers.set(sessionId, watcher);
+		} else if (watcher) {
+			for (let waited = 0; watcher.client.notifications.length === 0 && waited < 2000; waited += 10) {
+				await sleep(10);
+			}
+		}
+		const list = watcher ? await watcher.client.request(watcher.nextId++, "tools/list", {}) : { result: { tools: [] } };
+		const names = (list.result?.tools ?? []).map((entry) => entry.name).join(",");
+		const changed = watcher ? watcher.client.notifications.splice(0).join(",") : "";
+		update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `LISTCHANGED<<<${changed}>>> TOOLS<<<${names}>>>` } });
+		return turn.finish("end_turn");
+	}
 	const mcpMatch = /MCPCALL:([\w-]+):(\{.*?\})(?:$|\s)/.exec(text);
 	if (mcpMatch) {
 		const [, tool, json] = mcpMatch;
@@ -500,6 +603,17 @@ async function handlePrompt(message) {
 			const settled = await Promise.race([pending, sleep(300).then(() => ({ error: { message: "still pending" } }))]);
 			update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: "failed" });
 			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `MCP-DROPPED CALL<<<${callText(settled)}>>>` } });
+			return turn.finish("end_turn");
+		}
+		if (process.env.FAKE_MCP_DISCONNECT === "1") {
+			// WHY: the test opens each gate once it has seen the provider's state, so no step depends on timing.
+			const opened = await gate("disconnect");
+			client.disconnect();
+			const settled = await Promise.race([pending, sleep(1000).then(() => null)]);
+			const released = opened && (await gate("release"));
+			const text = !released ? "GATE-TIMEOUT" : settled === null ? "DISCONNECTED STILL-PENDING" : `DISCONNECTED CALL<<<${callText(settled)}>>>`;
+			update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "m1", status: "failed" });
+			update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 			return turn.finish("end_turn");
 		}
 		if (process.env.FAKE_MCP_CANCEL === "1" || process.env.FAKE_MCP_GIVEUP === "1") {
@@ -573,9 +687,45 @@ async function handlePrompt(message) {
 		}
 	}
 
+	const pem = {
+		pem: 'cat > .env <<EOF\nPRIVATE_KEY="-----BEGIN KEY-----\nMIIEpemline1\npemline2end\n-----END KEY-----"\nEOF',
+		cookie: 'PRIVATE_KEY="fixture-first\nfixture-cookie-body\nCookie: fixture-demo"',
+		header: 'curl -H "Authorization: Bearer fixture-auth-1\nfixture-auth-2" https://api.test',
+		typo: 'password="fixture-misquoted\nPRIVATE_KEY="fixture-first\nfixture-typo-body',
+		closed: 'password="fixture-misquoted\nPRIVATE_KEY="fixture-first\nfixture-typo-body"\nnext',
+		mixed: `password="fixture-misquoted\nPRIVATE_KEY='fixture-first"inside\nfixture-mixed-body'`,
+		scheme: "deploy --password=Bearer fixture-scheme-token --host h",
+		adjacent: 'deploy --password=Basic --token="fixture-adjacent token" --host h',
+		spaced: 'password=Basic api_key= "fixture-spaced-1\nfixture-spaced-2"',
+		hyphen: "password=Bearer -fixture-hyphen-token",
+		shell: "sh -c 'deploy --password=Bearer fixture-shell-token'",
+		padded: "deploy --password=Bearer fixture-paddedtoken= --host h",
+		standalone: 'curl -H "X: y" -d Bearer api_key="fixture-standalone-1\nfixture-standalone-2"',
+		emptycookie: 'password=\nCookie: sid="fixture-first\nfixture-second"',
+		emptybasic: "password=\nAuthorization: Basic fixture-basic-secret",
+	}[text.match(/SECRETPEM:(\w+)/)?.[1] ?? ""];
 	const steps = [
 		{ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Considering the request... " } },
-		{ sessionUpdate: "tool_call", toolCallId: "t1", title: "grep for secrets", kind: "search", status: "pending" },
+		{
+			sessionUpdate: "tool_call",
+			toolCallId: "t1",
+			title: text.includes("SECRETINPUT")
+				? "curl -H 'Authorization: Bearer sk-live-123' https://api.test/v1"
+				: text.includes("LONGTITLE")
+					? `echo ${"a".repeat(20_000)}`
+					: pem ?? "grep for secrets",
+			kind: "search",
+			status: "pending",
+			...(pem && { rawInput: { command: pem } }),
+			...(text.includes("SECRETINPUT") && {
+				rawInput: {
+					command: "curl -H 'Authorization: Bearer sk-live-123' -H 'Cookie: session=cookie-321; theme=dark' 'https://api.test/v1?token=tok-456'",
+					retry: String.raw`curl -H "Authorization: Digest username=\"me\", nonce=\"nonce-654\", response=\"resp-987\"" https://api.test/v1`,
+					login: String.raw`mysql --password="alpha \"pw-135\" beta" -h db`,
+					env: { API_KEY: "key-789", HOME: "/home/me" },
+				},
+			}),
+		},
 		{ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "in_progress" },
 		{
 			sessionUpdate: "tool_call_update",
@@ -587,7 +737,7 @@ async function handlePrompt(message) {
 		{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } },
 		{
 			sessionUpdate: "agent_message_chunk",
-			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${MODELS ? ` [model=${settings.model} thought=${settings.thought}]` : ""}` },
+			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${MODELS ? ` [model=${settingsOf(sessionId).model} thought=${settingsOf(sessionId).thought}]` : ""}` },
 		},
 	];
 	if (text.includes("ONESHOT")) {
@@ -733,18 +883,32 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				replyError(message.id, -32_000, "Authentication required");
 			} else if (++sessionNewCounter === Number(process.env.FAKE_FAIL_SESSION_N)) {
 				const { id } = message;
-				setTimeout(() => replyError(id, -32_603, "fake session/new failure"), Number(process.env.FAKE_FAIL_SESSION_DELAY ?? 0));
+				if (process.env.FAKE_FAIL_SESSION_GATE === "1") {
+					writeFileSync(`${process.env.FAKE_GATE_DIR}/session-new-failing`, "");
+					void gate("fail-session").then(() => replyError(id, -32_603, "fake session/new failure"));
+				} else {
+					replyError(id, -32_603, "fake session/new failure");
+				}
 			} else {
-				const sessionId = `sess-${++sessionCounter}`;
-				sessionParams.set(sessionId, message.params);
-				reply(message.id, { sessionId, ...sessionExtras() });
-				update(sessionId, {
-					sessionUpdate: "available_commands_update",
-					availableCommands: [
-						{ name: "context", description: "Show context usage" },
-						{ name: "session", description: "Session tools", input: { hint: "info | rename" } },
-					],
-				});
+				const { id, params } = message;
+				const open = () => {
+					const sessionId = `sess-${++sessionCounter}`;
+					sessionParams.set(sessionId, params);
+					reply(id, { sessionId, ...sessionExtras(settingsOf(sessionId)) });
+					update(sessionId, {
+						sessionUpdate: "available_commands_update",
+						availableCommands: [
+							{ name: "context", description: "Show context usage" },
+							{ name: "session", description: "Session tools", input: { hint: "info | rename" } },
+						],
+					});
+				};
+				if (sessionNewCounter === Number(process.env.FAKE_HOLD_SESSION_N)) {
+					writeFileSync(`${process.env.FAKE_GATE_DIR}/session-new-held`, "");
+					void gate("session-new-release").then(open);
+				} else {
+					open();
+				}
 			}
 			break;
 		case "session/set_config_option": {
@@ -754,9 +918,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 				break;
 			}
 			const { id } = message;
+			if (process.env.FAKE_SETTINGS_LOG) {
+				appendFileSync(process.env.FAKE_SETTINGS_LOG, `${configId}=${value}\n`);
+			}
+			if (configId === "model" && value === process.env.FAKE_FAIL_MODEL) {
+				replyError(id, -32_603, `fake failure switching to ${value}`);
+				break;
+			}
 			const apply = () => {
+				const settings = settingsOf(message.params.sessionId);
 				settings[configId === "model" ? "model" : "thought"] = value;
-				reply(id, { configOptions: configOptions() });
+				if (process.env.FAKE_SETTINGS_APPLIED_LOG) {
+					appendFileSync(process.env.FAKE_SETTINGS_APPLIED_LOG, `${configId}=${value}\n`);
+				}
+				reply(id, { configOptions: configOptions(settings) });
 			};
 			const delay = Number(process.env.FAKE_SETTING_DELAY ?? 0);
 			if (delay > 0) {
@@ -770,7 +945,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			if (MODELS !== "legacy") {
 				replyError(message.id, -32_601, "Method not found");
 			} else {
-				settings.model = message.params.modelId;
+				settingsOf(message.params.sessionId).model = message.params.modelId;
 				reply(message.id, {});
 			}
 			break;
@@ -788,9 +963,31 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 			}
 			const steerText = (message.params.prompt ?? []).map((block) => block?.text ?? "").join("");
 			const running = activePrompts.get(message.params.sessionId);
-			if (running && !running.finished) {
+			if (running && !running.finished && process.env.FAKE_STEERING_RESULT !== undefined) {
+				reply(message.id, JSON.parse(process.env.FAKE_STEERING_RESULT));
+			} else if (running && !running.finished && process.env.FAKE_STEER_GATE === "1") {
+				const refusal = process.env.FAKE_STEER_GATE_REFUSAL;
+				if (refusal === undefined) {
+					steered.push(steerText);
+				}
+				if (process.env.FAKE_STEER_GATE_TOOL === "1") {
+					update(message.params.sessionId, { sessionUpdate: "tool_call", toolCallId: "g1", title: "Gated tool", kind: "execute", status: "in_progress" });
+				}
+				void (process.env.FAKE_STEER_GATE_TOOL === "1" ? sleep(100) : Promise.resolve())
+					.then(() => writeFileSync(`${process.env.FAKE_GATE_DIR}/steer-arrived`, ""))
+					.then(() => gate("steer-release"))
+					.then(() => {
+						if (refusal === undefined) {
+							reply(message.id, { outcome: "injected" });
+						} else if (refusal === "error") {
+							replyError(message.id, -32_603, "fake steering failure");
+						} else {
+							reply(message.id, JSON.parse(refusal));
+						}
+					});
+			} else if (running && !running.finished) {
 				steered.push(steerText);
-				reply(message.id, { outcome: "steered" });
+				reply(message.id, { outcome: "injected" });
 			} else {
 				reply(message.id, { outcome: "promptRequired", reason: "noRunningTurn" });
 			}

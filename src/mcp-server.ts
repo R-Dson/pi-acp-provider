@@ -6,7 +6,8 @@
  * HTTP path or the stdio relay's handshake, so a call names the session it
  * came from, and a revoked session's calls are refused.
  * Tool lists are read live, so a changed Pi loadout is visible on the next
- * `tools/list`; stdio connections are also told with `list_changed`.
+ * `tools/list`; stdio connections are also told with `list_changed`. HTTP has
+ * no server-initiated stream, so it does not advertise `listChanged`.
  *
  * Two transports, both bound to this machine. Each session's token is an HMAC of
  * its agent id and nonce under a per-process key, compared in constant time:
@@ -41,6 +42,8 @@ const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 const MAX_HELLO_BYTES = 4096;
 /** Caps concurrent loopback HTTP connections so a misbehaving peer cannot exhaust sockets or file descriptors. */
 const MAX_CONNECTIONS = 256;
+/** The relay sends its handshake as soon as it connects; a peer silent for longer is not the relay. */
+const HELLO_TIMEOUT_MS = 10_000;
 
 export interface McpTool {
 	name: string;
@@ -63,6 +66,8 @@ export interface McpCall {
 	arguments: JsonObject;
 	/** Aborts when the agent cancels the request or disconnects. */
 	signal: AbortSignal;
+	/** What `PiMcpServerOptions.admit` returned when the request was admitted, before its body was read. */
+	admission: unknown;
 }
 
 export interface PiMcpServerOptions {
@@ -72,6 +77,13 @@ export interface PiMcpServerOptions {
 	log?: ((message: string) => void) | undefined;
 	/** The largest HTTP body or stdio line accepted, in bytes; larger ones get 413 or a closed connection. */
 	maxRequestBytes?: number;
+	/**
+	 * Called for each authenticated request as it is admitted (an HTTP request before its body uploads);
+	 * the value reaches `call` as `McpCall.admission`, so it can refuse a call whose context moved on since.
+	 */
+	admit?: (agentId: string, nonce: string) => object | null;
+	/** How long a stdio peer gets to send a valid handshake before it is disconnected (default 10 s). */
+	helloTimeoutMs?: number;
 }
 
 /** An ACP `McpServer` entry for `session/new`. */
@@ -230,6 +242,19 @@ const rpcError = (id: JsonRpcId | null, code: number, message: string) => ({ jso
 
 /** In-flight `tools/call` requests of one connection or HTTP MCP session, for `notifications/cancelled`. */
 type Inflight = Map<JsonRpcId, AbortController>;
+
+/** One connection to an agent's MCP client: who it is for and what the calls it starts belong to. */
+interface McpPeer {
+	agentId: string;
+	nonce: string;
+	/** Its requests in flight, by id, so `notifications/cancelled` can abort them. */
+	inflight: Inflight;
+	/** The calls started for one HTTP request, so the caller aborts exactly those when the client goes away; none over stdio. */
+	owned: Set<AbortController> | undefined;
+	transport: McpTransport;
+	/** The turn the message was admitted to (see `admit`); undefined when none did. */
+	admission: unknown;
+}
 
 /** An HTTP MCP session, issued as `Mcp-Session-Id` on `initialize`, so a cancellation in a later POST reaches its call. */
 interface HttpSession {
@@ -392,11 +417,11 @@ export class PiMcpServer {
 
 	/**
 	 * Answers one JSON-RPC message; null for notifications and responses. Never rejects.
-	 * A `tools/call` it starts adds its controller to `owned`, so the caller can abort exactly its own calls.
+	 * A `tools/call` it starts adds its controller to `peer.owned`, so the caller can abort exactly its own calls.
 	 */
-	private async handle(message: unknown, agentId: string, nonce: string, inflight: Inflight, owned?: Set<AbortController>): Promise<object | null> {
+	private async handle(message: unknown, peer: McpPeer): Promise<object | null> {
 		try {
-			return await this.dispatch(message, agentId, nonce, inflight, owned);
+			return await this.dispatch(message, peer);
 		} catch (error) {
 			const id = isRecord(message) && (typeof message.id === "string" || typeof message.id === "number") ? message.id : null;
 			this.options.log?.(`mcp request failed: ${errorMessage(error)}`);
@@ -404,13 +429,8 @@ export class PiMcpServer {
 		}
 	}
 
-	private async dispatch(
-		message: unknown,
-		agentId: string,
-		nonce: string,
-		inflight: Inflight,
-		owned: Set<AbortController> | undefined,
-	): Promise<object | null> {
+	private async dispatch(message: unknown, peer: McpPeer): Promise<object | null> {
+		const { agentId, nonce, inflight, owned, transport, admission } = peer;
 		if (!isRecord(message) || typeof message.method !== "string") {
 			return null;
 		}
@@ -431,7 +451,7 @@ export class PiMcpServer {
 				const requested = typeof params.protocolVersion === "string" ? params.protocolVersion : "";
 				return rpcResult(id, {
 					protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
-					capabilities: { tools: { listChanged: true } },
+					capabilities: { tools: transport === "stdio" ? { listChanged: true } : {} },
 					serverInfo: { name: PI_MCP_SERVER, version: "1.0.0" },
 					instructions: "Pi's tools. Pi runs each call itself, with its own approvals and display.",
 				});
@@ -451,7 +471,7 @@ export class PiMcpServer {
 				inflight.set(id, controller);
 				owned?.add(controller);
 				try {
-					return rpcResult(id, await this.options.call({ agentId, nonce, name, arguments: args, signal: controller.signal }));
+					return rpcResult(id, await this.options.call({ agentId, nonce, name, arguments: args, signal: controller.signal, admission }));
 				} catch (error) {
 					const text = errorMessage(error);
 					return rpcResult(id, { content: [{ type: "text", text }], isError: true });
@@ -510,6 +530,8 @@ export class PiMcpServer {
 		if (this.nonces.get(nonce) !== agentId) {
 			return void response.writeHead(403).end();
 		}
+		// WHY: taken before the body uploads, so a call that straddles the end of a turn is not run in the next.
+		const admission = this.options.admit?.(agentId, nonce);
 		const sessionHeader = request.headers["mcp-session-id"];
 		const sessionKey = typeof sessionHeader === "string" ? sessionHeader : `nonce:${nonce}`;
 		const known = this.httpSessions.get(sessionKey);
@@ -578,7 +600,8 @@ export class PiMcpServer {
 				controller.abort();
 			}
 		});
-		const replies = (await Promise.all(messages.map((message) => this.handle(message, agentId, nonce, inflight, owned)))).filter(
+		const peer: McpPeer = { agentId, nonce, inflight, owned, transport: "http", admission };
+		const replies = (await Promise.all(messages.map((message) => this.handle(message, peer)))).filter(
 			(reply): reply is object => reply !== null,
 		);
 		if (response.destroyed || response.writableEnded) {
@@ -610,22 +633,32 @@ export class PiMcpServer {
 	private serveSocket(socket: Socket): void {
 		let owner: { agentId: string; nonce: string } | null = null;
 		const inflight: Inflight = new Map();
+		// WHY: a deadline from connection time, not an idle timeout, which a peer trickling bytes would never reach.
+		const helloDeadline = setTimeout(() => socket.destroy(), this.options.helloTimeoutMs ?? HELLO_TIMEOUT_MS);
 		socket.on("error", (error) => this.options.log?.(`mcp socket error: ${error.message}`));
 		socket.on("close", () => {
+			clearTimeout(helloDeadline);
 			this.sockets.delete(socket);
 			for (const controller of inflight.values()) {
 				controller.abort();
 			}
 		});
-		// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
+		// WHY: admission is taken when a request line starts, as HTTP takes it before the body uploads, so a
+		// request whose bytes span the end of one turn belongs to the turn it started in.
+		let admission: unknown;
 		readLines(
 			socket,
+			// WHY: the limit is read per line, so a request sent in the same chunk as the handshake gets the post-handshake limit.
 			() => (owner === null ? MAX_HELLO_BYTES : this.maxRequestBytes),
 			(line) => {
 				let message: unknown;
 				try {
 					message = JSON.parse(line);
 				} catch {
+					// Only the relay connects here, and its handshake is JSON.
+					if (owner === null) {
+						socket.destroy();
+					}
 					return;
 				}
 				if (owner === null) {
@@ -644,19 +677,25 @@ export class PiMcpServer {
 					}
 					owner = { agentId: agent, nonce: session };
 					this.sockets.set(socket, { ...owner, inflight });
+					clearTimeout(helloDeadline);
 					return;
 				}
 				if (!this.sockets.has(socket)) {
 					return;
 				}
-				void this.handle(message, owner.agentId, owner.nonce, inflight).then((reply) => {
+				void this.handle(message, { ...owner, inflight, owned: undefined, transport: "stdio", admission }).then((reply) => {
 					if (reply && socket.writable) {
 						socket.write(`${JSON.stringify(reply)}\n`);
 					}
 				});
 			},
 			() => socket.destroy(),
-			{ active: () => !socket.destroyed },
+			{
+				active: () => !socket.destroyed,
+				onStart: () => {
+					admission = owner === null ? undefined : this.options.admit?.(owner.agentId, owner.nonce);
+				},
+			},
 		);
 	}
 }

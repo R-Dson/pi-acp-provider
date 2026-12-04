@@ -7,10 +7,11 @@
  * session shutdown so no orphans remain.
  */
 
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { autoReject } from "./acp.ts";
+import { autoReject, errorMessage, isRecord } from "./acp.ts";
 import { loadSettings, resolveConfig } from "./config.ts";
 import { ACP_TOOL_NAME, createAcpToolDefinition } from "./native-tools.ts";
 import { ACP_PROVIDER_ID, createAcpProvider } from "./provider.ts";
@@ -35,6 +36,36 @@ function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPol
 	};
 }
 
+/**
+ * The `acp` catalogue Pi persisted in `models-store.json`, its records as written; none when the file is
+ * missing or malformed. Each record is checked when the catalogue seeds the provider's models.
+ * WHY: Pi hands this catalogue over only through a model refresh, and at startup an unawaited
+ * registration refresh can supersede the awaited one, so print mode, `--list-models` and routers
+ * resolving models would otherwise see just the default `acp/<agent id>` models.
+ * WARN: the extension reads the CLI's default store in the agent directory, since Pi does not tell
+ * extensions which store its runtime uses. An SDK runtime with a custom `modelsStorePath` or an in-memory
+ * store lists this catalogue until its first refresh, which replaces it wholly with that store's entries.
+ */
+function loadStoredModels(log: ((message: string) => void) | undefined): Array<unknown> | undefined {
+	const path = join(getAgentDir(), "models-store.json");
+	let json: unknown;
+	try {
+		json = JSON.parse(readFileSync(path, "utf8"));
+	} catch (error) {
+		// WHY: a first run has no store yet; one that exists but cannot be read or parsed is worth a trace.
+		if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+			log?.(`the persisted catalogue ${path} could not be read: ${errorMessage(error)}`);
+		}
+		return undefined;
+	}
+	const entry = isRecord(json) ? json[ACP_PROVIDER_ID] : undefined;
+	if (!isRecord(entry) || !Array.isArray(entry.models)) {
+		return undefined;
+	}
+	// WHY: `Array.isArray` types the records `any[]`; the copy gives them the `unknown[]` the catalogue checks them as.
+	return entry.models.map((model: unknown) => model);
+}
+
 export default function acpExtension(pi: ExtensionAPI): void {
 	const settingsPath = join(getAgentDir(), "settings.json");
 	const config = resolveConfig({ settings: loadSettings(settingsPath), env: process.env });
@@ -44,6 +75,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 	const handle = createAcpProvider({
 		config,
 		log,
+		storedModels: loadStoredModels(log),
 		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),

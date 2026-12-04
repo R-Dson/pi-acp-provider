@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
-import { fakePath } from "./helpers.ts";
+import { fakePath, storedModel, until } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -51,6 +51,36 @@ function withSettings(settings: unknown, fn: () => void | Promise<void>) {
 		}
 	});
 }
+
+/** The models the registered provider lists right after registration, before any refresh. */
+function registeredModelIds(storeText: string | undefined): Array<string> {
+	if (storeText !== undefined) {
+		writeFileSync(join(process.env.PI_CODING_AGENT_DIR ?? "", "models-store.json"), storeText);
+	}
+	const { pi, providers } = makeFakePi();
+	acpExtension(pi);
+	return (providers[0] as { getModels: () => Array<{ id: string }> }).getModels().map((model) => model.id);
+}
+
+void test("the persisted acp catalogue is listed from registration", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		const store = { acp: { checkedAt: 0, models: [storedModel("fake"), storedModel("fake/fast"), storedModel("other/x"), { ...storedModel(""), id: undefined }] } };
+		assert.deepEqual(registeredModelIds(JSON.stringify(store)), ["fake", "fake/fast"]);
+	}));
+
+void test("a stored model missing a field Pi reads is not registered", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		const { input: _input, ...noInput } = storedModel("fake/fast");
+		const models = [storedModel("fake"), noInput, storedModel("fake/smart", { cost: null }), storedModel("fake/other", { provider: "openai" }), { id: "fake/bare" }, storedModel("fake/kept")];
+		assert.deepEqual(registeredModelIds(JSON.stringify({ acp: { checkedAt: 0, models } })), ["fake", "fake/kept"]);
+	}));
+
+void test("a missing or malformed models store leaves only the default models", () =>
+	withSettings({ acp: { agents: { fake: { command: "fake" } } } }, () => {
+		assert.deepEqual(registeredModelIds(undefined), ["fake"]);
+		assert.deepEqual(registeredModelIds("{not json"), ["fake"]);
+		assert.deepEqual(registeredModelIds(JSON.stringify({ acp: { models: "x" } })), ["fake"]);
+	}));
 
 void test("agents from settings.json become acp models", () =>
 	withSettings(
@@ -110,9 +140,7 @@ void test("each agent gets a command that completes and runs its advertised slas
 				publish: async ({ update }: { update?: () => void }) => (update?.(), true),
 			});
 			// Commands arrive in a notification right after session/new.
-			for (let tries = 0; tries < 50 && !(await command.getArgumentCompletions("")); tries++) {
-				await new Promise((resolve) => setTimeout(resolve, 10));
-			}
+			await until(async () => (await command.getArgumentCompletions("")) !== null, "the agent's commands to arrive", 500);
 			assert.deepEqual(await command.getArgumentCompletions("se"), [
 				{ value: "session", label: "session", description: "Session tools (info | rename)" },
 			]);

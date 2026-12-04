@@ -41,13 +41,14 @@ export function sameJson(left: unknown, right: unknown): boolean {
 /**
  * Splits a readable stream into UTF-8 lines synchronously per chunk, stripping trailing `\r`.
  * Calls `onOverflow` without decoding or parsing once a line exceeds `limit()` bytes.
+ * `options.onStart` runs when the first byte of a line arrives, before that line reaches `onLine`.
  */
 export function readLines(
 	stream: NodeJS.ReadableStream,
 	limit: () => number,
 	onLine: (line: string) => void,
 	onOverflow: (cap: number) => void,
-	options: { active?: () => boolean; flushOnEnd?: boolean } = {},
+	options: { active?: () => boolean; flushOnEnd?: boolean; onStart?: () => void } = {},
 ): void {
 	const active = options.active ?? (() => true);
 	let pending: Array<Buffer> = [];
@@ -65,6 +66,9 @@ export function readLines(
 		while (active()) {
 			const newline = chunk.indexOf(0x0a, start);
 			const end = newline === -1 ? chunk.length : newline;
+			if (pendingBytes === 0 && end > start) {
+				options.onStart?.();
+			}
 			pendingBytes += end - start;
 			const cap = limit();
 			if (pendingBytes > cap) {
@@ -595,7 +599,13 @@ export function parsePromptUsage(result: unknown): AcpUsage | undefined {
 	};
 }
 
-/** `_session/steering` result: whether the message joined the running turn. */
+/**
+ * `_session/steering` result: whether the agent took the message, into the running turn (`injected`)
+ * or by starting a turn with it (`startedNewTurn`).
+ * WHY: any other answer takes the fallback, since a steer wrongly counted as delivered is lost while
+ * one sent again is merely repeated.
+ */
 export function parseSteerOutcome(result: unknown): "steered" | "promptRequired" {
-	return isRecord(result) && result.outcome === "promptRequired" ? "promptRequired" : "steered";
+	const taken = isRecord(result) && (result.outcome === "injected" || result.outcome === "startedNewTurn");
+	return taken ? "steered" : "promptRequired";
 }

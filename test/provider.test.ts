@@ -1,15 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import type { Api, AssistantMessageEvent, Message, Model } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Message, Model, Api } from "@earendil-works/pi-ai";
 import type { AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS } from "../src/config.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
 import type { AcpToolDetails } from "../src/native-tools.ts";
-import { collect, createProviderFactory, fakeAgent, firstModel, messageText } from "./helpers.ts";
+import { parseSessionUpdate } from "../src/acp.ts";
+import { createTurnStore } from "../src/live-turn.ts";
+import { PendingSteers } from "../src/session-sync.ts";
+import type { AcpClient, PromptResult } from "../src/acp-client.ts";
+import { collect, createProviderFactory, fakeAgent, firstModel, messageText, newGateDir, storedModel, until } from "./helpers.ts";
 
 const makeProvider = createProviderFactory(false);
 
@@ -647,6 +654,59 @@ void test("a model the agent does not offer fails with the available list", asyn
 	assert.match(last.error.errorMessage ?? "", /does not offer model 'ghost'. Available: fast, smart/);
 });
 
+function offeringAgent(models: Array<string>, settingsLog: string): AcpAgentConfig {
+	const thoughts = Object.fromEntries(models.map((id) => [id, null]));
+	return fakeAgent({ env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: JSON.stringify(thoughts), FAKE_SETTINGS_LOG: settingsLog } });
+}
+
+void test("a model id that lost or gained a provider prefix selects the one offered model it names", async (t) => {
+	for (const [offered, requested] of [
+		[["fast", "gemini/gemini-4-hydrogen"], "gemini-4-hydrogen"],
+		[["fast", "gemini-4-hydrogen"], "gemini/gemini-4-hydrogen"],
+		[["fast", "proxy/vendor/model"], "model"],
+		[["fast", "proxy/vendor/model"], "vendor/model"],
+		[["other/m", "proxy/vendor/m"], "vendor/m"],
+	] as const) {
+		const settings = settingsLogPath();
+		t.after(settings.cleanup);
+		const logs: Array<string> = [];
+		const handle = makeProvider([offeringAgent([...offered], settings.path)], { log: (message) => logs.push(message) });
+		const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: `fake/${requested}` });
+		assert.ok(last?.type === "done", `${requested}: ${last?.type === "error" ? last.error.errorMessage : ""}`);
+		assert.ok(messageText(last.message).includes(`[model=${offered[1]} `), messageText(last.message));
+		assert.deepEqual(settings.read(), [`model=${offered[1]}`]);
+		assert.ok(logs.some((message) => message.includes(`model '${requested}' is offered as '${offered[1]}'`)), logs.join("\n"));
+	}
+});
+
+void test("an exact model id wins over a provider-prefixed one", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([offeringAgent(["m", "a/m"], settings.path)]);
+	const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/m" });
+	assert.ok(last?.type === "done");
+	assert.deepEqual(settings.read(), ["model=m"]);
+});
+
+void test("a model id that matches several offered models, or only one under another provider, is refused", async (t) => {
+	for (const [offered, requested] of [
+		[["a/m", "b/m"], "m"],
+		[["x/vendor/m", "y/vendor/m"], "vendor/m"],
+		[["a/m", "b/m"], "c/m"],
+		[["fast", "b/m"], "a/m"],
+		[["fast", "proxy/b/m"], "a/m"],
+		[["fast", "xm"], "m"],
+	] as const) {
+		const settings = settingsLogPath();
+		t.after(settings.cleanup);
+		const handle = makeProvider([offeringAgent([...offered], settings.path)]);
+		const last = await lastEvent(handle, "hi", { ...firstModel(handle), id: `fake/${requested}` });
+		assert.ok(last?.type === "error", requested);
+		assert.equal(last.error.errorMessage, `Fake agent does not offer model '${requested}'. Available: ${offered.join(", ")}.`);
+		assert.deepEqual(settings.read(), []);
+	}
+});
+
 void test("stored models are restored without spawning when network is not allowed", async () => {
 	const discovered = makeProvider([modelsAgent("config")]);
 	const first = storeContext();
@@ -664,10 +724,203 @@ void test("stored models are restored without spawning when network is not allow
 	assert.equal(offline.provider.getModels()[1]?.thinkingLevelMap?.high, "high");
 });
 
+void test("stored models passed at creation are listed before any refresh", async () => {
+	const discovered = makeProvider([modelsAgent("config")]);
+	const first = storeContext();
+	await discovered.provider.refreshModels?.(first.context);
+	const stored = first.persisted()?.models as Array<Model<Api>> | undefined;
+	assert.ok(stored);
+
+	const seeded = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], { storedModels: stored });
+	assert.deepEqual(
+		seeded.provider.getModels().map((model) => model.id),
+		["fake", "fake/fast", "fake/smart"],
+	);
+});
+
+void test("a refresh does not adopt a stored model missing a field Pi reads", async () => {
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })]);
+	const valid = { ...firstModel(handle), id: "fake/kept", name: "Kept" };
+	const { input: _input, ...noInput } = { ...valid, id: "fake/noinput", name: "No input" };
+	const published = await refreshOffline(handle, [firstModel(handle), valid, noInput as Model<Api>]);
+	assert.deepEqual(published.map((model) => model.id), ["fake", "fake/kept"]);
+	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake", "fake/kept"]);
+	assert.ok(handle.provider.getModels().every((model) => Array.isArray(model.input)));
+});
+
+void test("a refresh whose publication Pi rejects changes nothing, so a newer refresh persists the newer catalogue", async () => {
+	const base = { ...makeProvider([fakeAgent({ command: "/nonexistent/agent" })]).provider.getModels()[0]! };
+	const at = (id: string, contextWindow = 128_000): Model<Api> => ({ ...base, id, name: id, contextWindow });
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], { storedModels: [at("fake"), at("fake/startup", 50_000)] });
+	const refresh = (models: Array<Model<Api>>, accept: boolean) => {
+		let persisted: ReadonlyArray<Model<Api>> = [];
+		return handle.provider
+			.refreshModels?.({
+				allowNetwork: false,
+				signal: new AbortController().signal,
+				stored: { models, checkedAt: 0 },
+				publish: async ({ persist, update }) => {
+					persisted = (persist?.models ?? []) as Array<Model<Api>>;
+					if (accept) {
+						update?.();
+					}
+					return accept;
+				},
+			})
+			.then(() => persisted) ?? Promise.resolve(persisted);
+	};
+	await refresh([at("fake"), at("fake/old")], false);
+	assert.deepEqual(
+		handle.provider.getModels().map((model) => [model.id, model.contextWindow]),
+		[["fake", 128_000], ["fake/startup", 50_000]],
+		"the rejected refresh left the catalogue as it was",
+	);
+	const persisted = await refresh([at("fake"), at("fake/new")], true);
+	assert.deepEqual(persisted.map((model) => model.id), ["fake", "fake/new"]);
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [["fake", 128_000], ["fake/new", 128_000]]);
+});
+
+void test("a window a turn reports while discovery runs is the one persisted and listed", async (t) => {
+	const gateDir = newGateDir(t);
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_HOLD_SESSION_N: "2" } })]);
+	assert.ok((await lastEvent(handle, "hi"))?.type === "done", "a turn opens the conversation's session first");
+	const stored = handle.provider.getModels().map((entry) => ({ ...entry, contextWindow: 50_000 }));
+	let persisted: ReadonlyArray<Model<Api>> = [];
+	const refresh = handle.provider.refreshModels?.({
+		allowNetwork: true,
+		signal: new AbortController().signal,
+		stored: { models: stored, checkedAt: 0 },
+		publish: async ({ persist, update }) => {
+			persisted = (persist?.models ?? []) as Array<Model<Api>>;
+			update?.();
+			return true;
+		},
+	});
+	await until(() => existsSync(join(gateDir, "session-new-held")), "discovery's session/new");
+	assert.ok((await lastEvent(handle, "USAGE please"))?.type === "done", "the turn reports a 200000 window");
+	writeFileSync(join(gateDir, "session-new-release"), "");
+	await refresh;
+	assert.deepEqual(persisted.map((entry) => [entry.id, entry.contextWindow]), [["fake", 200_000]]);
+	assert.deepEqual(handle.provider.getModels().map((entry) => [entry.id, entry.contextWindow]), [["fake", 200_000]]);
+});
+
 void test("agents without model support list only their default model after discovery", async () => {
 	const handle = makeProvider();
 	await handle.provider.refreshModels?.(storeContext().context);
 	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake"]);
+});
+
+const PER_MODEL_THOUGHTS = JSON.stringify({ fast: null, hydrogen: ["low", "medium", "high", "xhigh"], carbon: ["low", "medium", "high"] });
+
+function perModelAgent(settingsLog: string, extraEnv: Record<string, string> = {}): AcpAgentConfig {
+	return fakeAgent({ env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: PER_MODEL_THOUGHTS, FAKE_SETTINGS_LOG: settingsLog, ...extraEnv } });
+}
+
+function settingsLogPath(): { path: string; read: () => Array<string>; cleanup: () => void } {
+	const dir = mkdtempSync(join(tmpdir(), "acp-settings-"));
+	const path = join(dir, "settings.log");
+	return {
+		path,
+		read: () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []),
+		cleanup: () => rmSync(dir, { recursive: true, force: true }),
+	};
+}
+
+void test("discovery reads each model's own thought_level and restores the initial model", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.deepEqual([...byId.keys()], ["fake", "fake/fast", "fake/hydrogen", "fake/carbon"]);
+
+	// The bare model is the initial one (fast), which offers no reasoning option.
+	assert.equal(byId.get("fake")?.reasoning, false);
+	assert.equal(byId.get("fake")?.thinkingLevelMap, undefined);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/fast")?.thinkingLevelMap, undefined);
+
+	const hydrogen = byId.get("fake/hydrogen");
+	assert.equal(hydrogen?.reasoning, true);
+	assert.deepEqual(hydrogen?.thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null });
+	const carbon = byId.get("fake/carbon");
+	assert.equal(carbon?.reasoning, true);
+	assert.deepEqual(carbon?.thinkingLevelMap, { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: null, max: null });
+
+	// Visits each non-current model once, then switches back to the initial one.
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast"]);
+	const last = await lastEvent(handle, "hi");
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), /\[model=fast /);
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast"]);
+});
+
+void test("discovery starting on a reasoning model gives the bare model that model's levels", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_DEFAULT_MODEL: "carbon" })]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.equal(byId.get("fake")?.reasoning, true);
+	assert.equal(byId.get("fake")?.thinkingLevelMap?.xhigh, null);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.deepEqual(settings.read(), ["model=fast", "model=hydrogen", "model=carbon"]);
+});
+
+void test("discovery after a request moved the shared session to a reasoning model probes its own session", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	// A stream without a Pi session id moves the "" session from its initial model (fast) to hydrogen.
+	const moved = await lastEvent(handle, "hi", { ...firstModel(handle), id: "fake/hydrogen" });
+	assert.ok(moved?.type === "done");
+	assert.match(messageText(moved.message), /\[model=hydrogen /);
+
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.equal(byId.get("fake")?.reasoning, false);
+	assert.equal(byId.get("fake")?.thinkingLevelMap, undefined);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(byId.get("fake/carbon")?.thinkingLevelMap?.xhigh, null);
+	// Discovery starts its own session on the initial model and ends back on it.
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=hydrogen", "model=carbon", "model=fast"]);
+});
+
+void test("a model that fails to switch during discovery falls back to the initial model's levels", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const logs: Array<string> = [];
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_DEFAULT_MODEL: "hydrogen", FAKE_FAIL_MODEL: "carbon" })], {
+		log: (message) => logs.push(message),
+	});
+	await handle.provider.refreshModels?.(storeContext().context);
+	const byId = new Map(handle.provider.getModels().map((model) => [model.id, model]));
+	assert.deepEqual([...byId.keys()], ["fake", "fake/fast", "fake/hydrogen", "fake/carbon"]);
+	assert.equal(byId.get("fake/fast")?.reasoning, false);
+	assert.equal(byId.get("fake/hydrogen")?.thinkingLevelMap?.xhigh, "xhigh");
+	// Carbon could not be inspected, so it takes the initial model's (hydrogen's) levels.
+	assert.equal(byId.get("fake/carbon")?.reasoning, true);
+	assert.equal(byId.get("fake/carbon")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.equal(byId.get("fake")?.thinkingLevelMap?.xhigh, "xhigh");
+	assert.ok(logs.some((message) => /could not switch to model 'carbon' during discovery/.test(message)), logs.join("\n"));
+	assert.ok(!logs.some((message) => /model discovery failed/.test(message)), logs.join("\n"));
+	assert.deepEqual(settings.read(), ["model=fast", "model=carbon", "model=hydrogen"]);
+});
+
+void test("a single-model agent is discovered without switching models", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([
+		fakeAgent({
+			env: { FAKE_MODELS: "config", FAKE_MODEL_THOUGHTS: JSON.stringify({ fast: ["low", "high"] }), FAKE_SETTINGS_LOG: settings.path },
+		}),
+	]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const fast = handle.provider.getModels().find((model) => model.id === "fake/fast");
+	assert.equal(fast?.thinkingLevelMap?.high, "high");
+	assert.deepEqual(settings.read(), []);
 });
 
 void test("an agent slash command sent as the prompt returns the agent's output", async () => {
@@ -1043,8 +1296,14 @@ void test("a prompt prepared before the agent restarted is not sent into another
 	assert.doesNotMatch(messageText(after.message), /ECHO held/);
 });
 
-void test("a replacement's model is applied after a superseded request's settings change lands", async () => {
-	const handle = makeProvider([fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300" } })]);
+void test("a replacement's model is applied after a superseded request's settings change lands", async (t) => {
+	const received = settingsLogPath();
+	const applied = settingsLogPath();
+	t.after(received.cleanup);
+	t.after(applied.cleanup);
+	const handle = makeProvider([
+		fakeAgent({ env: { FAKE_MODELS: "config", FAKE_SETTING_DELAY: "300", FAKE_SETTINGS_LOG: received.path, FAKE_SETTINGS_APPLIED_LOG: applied.path } }),
+	]);
 	await handle.provider.refreshModels?.(storeContext().context);
 	const smart = handle.provider.getModels().find((candidate) => candidate.id === "fake/smart");
 	assert.ok(smart);
@@ -1054,20 +1313,29 @@ void test("a replacement's model is applied after a superseded request's setting
 	assert.ok(warm?.type === "done");
 	assert.match(messageText(warm.message), /\[model=fast /);
 	messages.push(warm.message, { role: "user", content: [{ type: "text", text: "SLOW again" }], timestamp: Date.now() + 1 });
+	// WHY: only lines logged from here on count, so no earlier settings change can satisfy the waits below.
+	const receivedBefore = received.read().length;
+	const appliedBefore = applied.read().length;
 	const superseded = collect(handle.provider.streamSimple(smart, normalizeContext({ messages }), { sessionId: "conv" }));
-	await new Promise((resolve) => setTimeout(resolve, 100));
+	await until(() => received.read().slice(receivedBefore).includes("model=smart"), "the superseded request's model change to reach the agent");
 	// WHY: the fake reads its model when a prompt starts, so the replacement's prompt waits until the
-	// superseded change (sent at about 0 ms, answered at 300 ms) has landed.
+	// superseded change has landed; a replacement that skipped its own change would then run on smart.
 	const replacement = (
 		await collect(
 			handle.provider.streamSimple(bare, normalizeContext({ messages }), {
 				sessionId: "conv",
-				onPayload: () => new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 400)),
+				onPayload: async () => {
+					await until(() => applied.read().slice(appliedBefore).includes("model=smart"), "the superseded model change to land");
+					return undefined;
+				},
 			}),
 		)
 	).at(-1);
 	assert.equal((await superseded).at(-1)?.type, "error");
-	assert.ok(replacement?.type === "done", `the replacement ends with ${replacement?.type}`);
+	assert.ok(
+		replacement?.type === "done",
+		`the replacement ends with ${replacement?.type}${replacement?.type === "error" ? `: ${replacement.error.errorMessage}` : ""}`,
+	);
 	assert.match(messageText(replacement.message), /\[model=fast /);
 });
 
@@ -1124,4 +1392,400 @@ void test("unexpected throw inside runTurn ends the stream with an error instead
 	if (last?.type === "error") {
 		assert.match(last.error.errorMessage ?? "", /pi-acp-provider failed: unexpected bug/);
 	}
+});
+
+/** The stream's events, or "open" when it has not ended within `ms`. */
+async function settledWithin(stream: AssistantMessageEventStream, ms = 2000): Promise<Array<AssistantMessageEvent> | "open"> {
+	let timer: NodeJS.Timeout | undefined;
+	const open = new Promise<"open">((resolve) => (timer = setTimeout(() => resolve("open"), ms)));
+	try {
+		return await Promise.race([collect(stream), open]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+for (const [label, log] of [
+	["a logging", (_message: string) => {}],
+	["a throwing", (message: string) => {
+		if (message.startsWith("stream crashed")) {
+			throw new Error("logger exploded");
+		}
+	}],
+] as const) {
+	void test(`a request that throws after the stream started ends the stream with an error, with ${label} logger`, async () => {
+		const unhandled: Array<unknown> = [];
+		const record = (reason: unknown): void => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", record);
+		try {
+			const logged: Array<string> = [];
+			const handle = makeProvider(undefined, {
+				nativeTools: () => {
+					throw new Error("nativeTools exploded");
+				},
+				log: (message) => {
+					logged.push(message);
+					log(message);
+				},
+			});
+			const events = await settledWithin(handle.provider.streamSimple(firstModel(handle), userContext("ECHO boom"), {}));
+			assert.notEqual(events, "open", "the stream must end");
+			const last = events === "open" ? undefined : events.at(-1);
+			assert.ok(last?.type === "error", `the stream ends with ${last?.type}`);
+			assert.equal(last.reason, "error");
+			assert.match(last.error.errorMessage ?? "", /nativeTools exploded/);
+			assert.ok(logged.includes("stream crashed: nativeTools exploded"), "the crash is still logged");
+			await new Promise((resolve) => setImmediate(resolve));
+			assert.deepEqual(unhandled.map(String), []);
+		} finally {
+			process.off("unhandledRejection", record);
+		}
+	});
+}
+
+void test("native tools: a second request continuing the same live turn ends the first one's stream", async (t) => {
+	const gateDir = newGateDir(t);
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir } })], { nativeTools: () => true });
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const displaced = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const current = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	const ended = await displaced;
+	assert.notEqual(ended, "open", "the displaced stream must end while the turn still runs");
+	const displacedLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(displacedLast?.type === "error", `the displaced stream ends with ${displacedLast?.type}`);
+	assert.equal(displacedLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await current).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the current stream ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0$/);
+});
+
+void test("native tools: an older continuation resuming after a newer one attached ends itself and leaves the newer one streaming", async (t) => {
+	const gateDir = newGateDir(t);
+	const handle = makeProvider([fakeAgent({ env: { FAKE_GATE_DIR: gateDir, FAKE_STEERING: "1", FAKE_STEER_GATE: "1" } })], {
+		nativeTools: () => true,
+	});
+	const model = firstModel(handle);
+	const options = { sessionId: "conv" };
+	const messages: Array<Message> = [{ role: "user", content: [{ type: "text", text: "HOLD go" }], timestamp: Date.now() }];
+	const first = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options))).at(-1);
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const call = first.message.content.at(-1);
+	assert.ok(call?.type === "toolCall");
+	messages.push(first.message, {
+		role: "toolResult",
+		toolCallId: call.id,
+		toolName: call.name,
+		content: [{ type: "text", text: "still running" }],
+		isError: false,
+		timestamp: Date.now(),
+	});
+	const steer: Message = { role: "user", content: [{ type: "text", text: "STEER-OLD" }], timestamp: Date.now() + 1 };
+	const older = settledWithin(handle.provider.streamSimple(model, normalizeContext({ messages: [...messages, steer] }), options));
+	await until(() => existsSync(join(gateDir, "steer-arrived")), "the older continuation's steer reaches the agent");
+	const newer = collect(handle.provider.streamSimple(model, normalizeContext({ messages }), options));
+	writeFileSync(join(gateDir, "steer-release"), "");
+	const ended = await older;
+	assert.notEqual(ended, "open", "the older continuation must end");
+	const olderLast = ended === "open" ? undefined : ended.at(-1);
+	assert.ok(olderLast?.type === "error", `the older continuation ends with ${olderLast?.type}`);
+	assert.equal(olderLast.reason, "aborted");
+	writeFileSync(join(gateDir, "release"), "");
+	const last = (await newer).at(-1);
+	assert.ok(last?.type === "done" && last.reason === "stop", `the newer continuation ends with ${last?.type}`);
+	assert.match(messageText(last.message), /Hello world #0/);
+});
+
+for (const [label, hook] of [
+	["that names another session", (payload: unknown) => ({ ...(payload as object), sessionId: "sess-1" })],
+	[
+		"whose payload serializes another session",
+		(payload: unknown) => {
+			const visible = payload as { sessionId: string; prompt: unknown };
+			return { ...visible, toJSON: () => ({ sessionId: "sess-1", prompt: visible.prompt }) };
+		},
+	],
+	["that returns the payload as a JSON string", (payload: unknown) => JSON.stringify({ ...(payload as object), sessionId: "sess-1" })],
+	["that returns an array", (payload: unknown) => [{ ...(payload as object), sessionId: "sess-1" }]],
+] as const) {
+	void test(`an onPayload hook ${label} fails the request without sending it`, async () => {
+		const handle = makeProvider();
+		const model = firstModel(handle);
+		const history: Array<Message> = [{ role: "user", content: [{ type: "text", text: "ECHO mine" }], timestamp: Date.now() }];
+		const own = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(own?.type === "done");
+		assert.match(messageText(own.message), /^ECHO\[sess-1\]/);
+		const hijack = (await collect(handle.provider.streamSimple(model, userContext("ECHO hijack"), { sessionId: "conv-b", onPayload: hook }))).at(-1);
+		assert.ok(hijack?.type === "error", `the redirected request ends with ${hijack?.type}`);
+		assert.match(hijack.error.errorMessage ?? "", /changed the ACP sessionId/);
+		history.push(own.message, { role: "user", content: [{ type: "text", text: "count" }], timestamp: Date.now() + 1 });
+		const after = (await collect(handle.provider.streamSimple(model, normalizeContext({ messages: history }), { sessionId: "conv-a" }))).at(-1);
+		assert.ok(after?.type === "done");
+		assert.match(messageText(after.message), /Hello world #1$/, "only conv-a's own prompts reached the agent");
+	});
+}
+
+void test("native tools: credentials in an agent tool's input are not saved in the tool call's arguments", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "SECRETINPUT go");
+	const first = finals[0];
+	assert.ok(first?.type === "done" && first.reason === "toolUse");
+	const saved = JSON.stringify(first.message);
+	for (const secret of ["sk-live-123", "cookie-321", "theme=dark", "tok-456", "nonce-654", "resp-987", "alpha", "pw-135", "key-789"]) {
+		assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+	}
+	const call = results[0];
+	assert.ok(call, "the native tool call was made");
+	assert.deepEqual((call.args as { input: unknown }).input, {
+		command: "curl -H 'Authorization: [redacted]' -H 'Cookie: [redacted]' 'https://api.test/v1?token=[redacted]'",
+		retry: 'curl -H "Authorization: [redacted]" https://api.test/v1',
+		login: 'mysql --password="[redacted]" -h db',
+		env: { API_KEY: "[redacted]", HOME: "/home/me" },
+	});
+	assert.equal((call.args as { title: unknown }).title, "curl -H 'Authorization: [redacted]' https://api.test/v1");
+});
+
+void test("inline tools: a credential in an agent tool's title is not written into the reply", async () => {
+	const handle = makeProvider();
+	const last = await lastEvent(handle, "SECRETINPUT go");
+	assert.ok(last?.type === "done");
+	const text = messageText(last.message);
+	assert.match(text, /Executing \[curl -H 'Authorization: \[redacted\]' https:\/\/api\.test\/v1\]/);
+	assert.doesNotMatch(JSON.stringify(last.message), /sk-live-123/);
+});
+
+for (const [shape, redacted, secrets] of [
+	["pem", 'cat > .env <<EOF\nPRIVATE_KEY="[redacted]"\nEOF', ["BEGIN KEY", "MIIEpemline1", "pemline2end", "END KEY"]],
+	["cookie", 'PRIVATE_KEY="[redacted]"', ["fixture-first", "fixture-cookie-body", "fixture-demo"]],
+	["header", 'curl -H "Authorization: [redacted]" https://api.test', ["fixture-auth-1", "fixture-auth-2"]],
+	["typo", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["closed", 'password="[redacted]"\nnext', ["fixture-misquoted", "fixture-first", "fixture-typo-body"]],
+	["mixed", 'password="[redacted]"', ["fixture-misquoted", "fixture-first", "inside", "fixture-mixed-body"]],
+	["scheme", "deploy --password=[redacted] --host h", ["Bearer", "fixture-scheme-token"]],
+	["adjacent", 'deploy --password=[redacted] --token="[redacted]" --host h', ["Basic", "fixture-adjacent"]],
+	["spaced", 'password=[redacted] api_key= "[redacted]"', ["Basic", "fixture-spaced"]],
+	["hyphen", "password=[redacted]", ["Bearer", "fixture-hyphen-token"]],
+	["shell", "sh -c 'deploy --password=[redacted]'", ["Bearer", "fixture-shell-token"]],
+	["padded", "deploy --password=[redacted] --host h", ["Bearer", "fixture-paddedtoken"]],
+	["standalone", 'curl -H "X: y" -d Bearer api_key="[redacted]"', ["fixture-standalone"]],
+	["emptycookie", "password=\nCookie: [redacted]", ["fixture-first", "fixture-second"]],
+	["emptybasic", "password=\nAuthorization: [redacted]", ["Basic", "fixture-basic-secret"]],
+] as const) {
+	void test(`native tools: a multi-line or overlapping credential (${shape}) is redacted whole in the saved input and title`, async () => {
+		const handle = makeProvider(undefined, { nativeTools: () => true });
+		const { finals, results } = await nativeTurn(handle, `SECRETPEM:${shape} go`);
+		const first = finals[0];
+		assert.ok(first?.type === "done" && first.reason === "toolUse");
+		const saved = JSON.stringify(first.message);
+		for (const secret of secrets) {
+			assert.doesNotMatch(saved, new RegExp(secret), `${secret} is saved`);
+		}
+		const call = results[0];
+		assert.ok(call, "the native tool call was made");
+		assert.deepEqual((call.args as { input: unknown }).input, { command: redacted });
+		assert.equal((call.args as { title: unknown }).title, redacted);
+	});
+}
+
+void test("native tools: a long tool title is cut before it is redacted and saved", async () => {
+	const handle = makeProvider(undefined, { nativeTools: () => true });
+	const { finals, results } = await nativeTurn(handle, "LONGTITLE go");
+	assert.ok(finals[0]?.type === "done");
+	const call = results[0];
+	assert.ok(call, "the native tool call was made");
+	const title = (call.args as { title: string }).title;
+	assert.equal(title, `echo ${"a".repeat(3995)}…`);
+});
+
+void test("inline tools: a long tool title is cut before it is written into the reply", async () => {
+	const last = await lastEvent(makeProvider(), "LONGTITLE go");
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), new RegExp(`Executing \\[echo a{3995}…\\]`));
+});
+
+void test("native tools: a tool call's repeated identities are kept once", () => {
+	const updates = [
+		...["tool_call", "tool_call_update", "tool_call_update", "tool_call_update"].map((sessionUpdate) =>
+			parseSessionUpdate({ update: { sessionUpdate, toolCallId: "t", name: "Bash", _meta: { claudeCode: { toolName: "Bash" } }, status: "in_progress" } }),
+		),
+		parseSessionUpdate({ update: { sessionUpdate: "tool_call_update", toolCallId: "t", name: "Shell" } }),
+	];
+	// WHY: the turn records what its prompt reports; a client that reports these updates and never settles drives it.
+	const acp = {
+		prompt: ({ onUpdate }: { onUpdate: (update: unknown) => void }) => {
+			for (const update of updates) {
+				assert.ok(update);
+				onUpdate(update);
+			}
+			return new Promise(() => {});
+		},
+	} as unknown as AcpClient;
+	const store = createTurnStore({
+		pendingSteers: new PendingSteers(),
+		syncOf: () => undefined,
+		reportedWindows: new Map(),
+		log: undefined,
+	});
+	const turn = store.publish({
+		key: "fake\u0000",
+		agent: fakeAgent(),
+		modelId: "fake",
+		acp,
+		sessionId: "s",
+		instance: undefined,
+		controller: new AbortController(),
+		native: true,
+		steering: false,
+		onRawUpdate: undefined,
+	});
+	turn.startPrompt({ payload: null, commit: () => {}, steers: [] });
+	assert.deepEqual(turn.activeToolIdentities("t"), ["Bash", "Shell"]);
+});
+
+void test("a cancelled turn that ends while no request is attached releases its key and claim; one that ended on its own stays", async () => {
+	const settleNext: Array<(result: PromptResult) => void> = [];
+	const acp = {
+		prompt: () => new Promise<PromptResult>((resolve) => settleNext.push(resolve)),
+	} as unknown as AcpClient;
+	const store = createTurnStore({ pendingSteers: new PendingSteers(), syncOf: () => undefined, reportedWindows: new Map(), log: undefined });
+	/** Starts a turn under a claim of its own for `key`; its prompt settles when the next `settleNext` runs. */
+	const start = (key: string) => {
+		const turn = store.publish({
+			key,
+			agent: fakeAgent(),
+			modelId: "fake",
+			acp,
+			sessionId: "s",
+			instance: undefined,
+			controller: store.claim(key),
+			native: false,
+			steering: false,
+			onRawUpdate: undefined,
+		});
+		turn.startPrompt({ payload: null, commit: () => {}, steers: [] });
+		return turn;
+	};
+	const tick = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+	// As when the only continuation waiting on a steer is aborted: the turn is cancelled with nothing attached.
+	const cancelledKey = "fake\u0000";
+	const cancelled = start(cancelledKey);
+	assert.equal(store.get(cancelledKey), cancelled);
+	cancelled.controller.abort();
+	settleNext.shift()?.({ kind: "aborted" });
+	await tick();
+	assert.equal(store.get(cancelledKey), undefined, "the cancelled turn is no longer returned for its key");
+	assert.equal(store.keysInUse().has(cancelledKey), false, "its claim is released too");
+
+	// The next request for the key streams what a turn that ended on its own buffered, so it stays.
+	const endedKey = "ended\u0000";
+	const ended = start(endedKey);
+	settleNext.shift()?.({ kind: "finished", stopReason: "end_turn", usage: undefined });
+	await tick();
+	assert.equal(store.get(endedKey), ended, "a turn that ended on its own stays in the store");
+});
+
+void test("a request without a Pi session id keeps its model while discovery runs", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const handle = makeProvider([perModelAgent(settings.path)]);
+	let release: () => void = () => {};
+	const gate = new Promise<void>((resolve) => (release = resolve));
+	let paused: () => void = () => {};
+	const reached = new Promise<void>((resolve) => (paused = resolve));
+	const request = collect(
+		handle.provider.streamSimple({ ...firstModel(handle), id: "fake/hydrogen" }, userContext("hi"), {
+			onPayload: async () => {
+				paused();
+				await gate;
+				return undefined;
+			},
+		}),
+	);
+	await reached;
+	await handle.provider.refreshModels?.(storeContext().context);
+	release();
+	const last = (await request).at(-1);
+	assert.ok(last?.type === "done", `the request ends with ${last?.type}`);
+	assert.match(messageText(last.message), /\[model=hydrogen /, "discovery switched another session");
+});
+
+void test("the bare model gets no levels from another model when its own could not be read", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	// Switching back to fast fails, so the discovery session stays on carbon, and the next discovery starts there.
+	const handle = makeProvider([perModelAgent(settings.path, { FAKE_FAIL_MODEL: "fast" })]);
+	await handle.provider.refreshModels?.(storeContext().context);
+	assert.equal(handle.provider.getModels()[0]?.reasoning, false);
+	await handle.provider.refreshModels?.(storeContext().context);
+	const bare = handle.provider.getModels()[0];
+	assert.equal(bare?.id, "fake");
+	assert.equal(bare.reasoning, false, "carbon's levels are not the bare model's");
+	assert.equal(bare.thinkingLevelMap, undefined);
+	assert.deepEqual(settings.read(), ["model=hydrogen", "model=carbon", "model=fast", "model=fast", "model=hydrogen", "model=fast"]);
+});
+
+void test("discovery probes at most 12 models", async (t) => {
+	const settings = settingsLogPath();
+	t.after(settings.cleanup);
+	const ids = Array.from({ length: 20 }, (_, index) => `m${index}`);
+	const logs: Array<string> = [];
+	const handle = makeProvider(
+		[fakeAgent({ env: { FAKE_MODELS: "config", FAKE_DEFAULT_MODEL: "m0", FAKE_MODEL_THOUGHTS: JSON.stringify(Object.fromEntries(ids.map((id) => [id, ["low", "high"]]))), FAKE_SETTINGS_LOG: settings.path } })],
+		{ log: (message) => logs.push(message) },
+	);
+	await handle.provider.refreshModels?.(storeContext().context);
+	assert.equal(handle.provider.getModels().length, 21, "every offered model is still listed");
+	assert.deepEqual(settings.read(), [...ids.slice(1, 13).map((id) => `model=${id}`), "model=m0"]);
+	assert.ok(logs.some((message) => /probed 12 models during discovery/.test(message)), logs.join("\n"));
+});
+
+void test("Pi's newer stored catalogue replaces the one read at startup instead of being overwritten by it", async () => {
+	const handle = makeProvider([fakeAgent({ command: "/nonexistent/agent" })], {
+		storedModels: [storedModel("fake", { contextWindow: 50_000 }), storedModel("fake/old")],
+	});
+	assert.deepEqual(handle.provider.getModels().map((model) => model.id), ["fake", "fake/old"]);
+	const { context, persisted } = storeContext({ models: [storedModel("fake", { contextWindow: 64_000 }), storedModel("fake/new")] });
+	await handle.provider.refreshModels?.({ ...(context as object), allowNetwork: false } as never);
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [["fake", 64_000], ["fake/new", 128_000]]);
+	assert.deepEqual(persisted()?.models.map((model) => (model as Model<Api>).id), ["fake", "fake/new"]);
+});
+
+void test("Pi's stored catalogue resets startup windows and drops agents it no longer lists, keeping windows reported live", async () => {
+	const handle = makeProvider([fakeAgent(), fakeAgent({ id: "other", name: "Other agent", command: "/nonexistent/agent" })], {
+		storedModels: [storedModel("fake", { contextWindow: 50_000 }), storedModel("fake/old", { contextWindow: 60_000 }), storedModel("other", { contextWindow: 70_000 }), storedModel("other/old")],
+	});
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), [
+		["fake", 50_000],
+		["fake/old", 60_000],
+		["other", 70_000],
+		["other/old", 128_000],
+	]);
+	// The agent reports a 200000 window for the bare model during a turn.
+	assert.equal((await lastEvent(handle, "USAGE please"))?.type, "done");
+	const { context, persisted } = storeContext({ models: [storedModel("fake"), storedModel("fake/old")] });
+	await handle.provider.refreshModels?.({ ...(context as object), allowNetwork: false } as never);
+	const expected = [
+		["fake", 200_000],
+		["fake/old", 128_000],
+		["other", 128_000],
+	];
+	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), expected);
+	assert.deepEqual(persisted()?.models.map((model) => [(model as Model<Api>).id, (model as Model<Api>).contextWindow]), expected);
 });

@@ -3,9 +3,20 @@ import assert from "node:assert/strict";
 import type { AssistantMessage, Message, StopReason, UserMessage } from "@earendil-works/pi-ai";
 import { zeroUsage } from "../src/message-writer.ts";
 import { ACP_PROVIDER_ID } from "../src/models.ts";
-import { LATE_STEER_NOTE, PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, noteStreamed, partsIn } from "../src/session-sync.ts";
-import type { PromptBuild, PromptInput, SyncState } from "../src/session-sync.ts";
-import { messageKey } from "../src/transcript.ts";
+import { isRecord } from "../src/acp.ts";
+import { LATE_STEER_NOTE, PendingSteers, buildPromptBlocks, diverged, keepConfirmed, newSyncState, noteStreamed, partsInSerialized } from "../src/session-sync.ts";
+import type { PromptBuild, PromptInput, PromptPart, SyncState } from "../src/session-sync.ts";
+import { messageKey, stableJson } from "../src/transcript.ts";
+import type { AcpContentBlock } from "../src/transcript.ts";
+
+/** `partsInSerialized` for a test that passes live blocks: each is serialized with `stableJson` first. */
+function partsIn(parts: ReadonlyArray<PromptPart>, payload: unknown): Array<PromptPart> {
+	const prompt: Array<unknown> = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
+	return partsInSerialized(
+		parts,
+		prompt.map((block) => ({ block, text: stableJson(block) })),
+	);
+}
 
 let clock = 1000;
 const user = (text: string): UserMessage => ({ role: "user", content: [{ type: "text", text }], timestamp: ++clock });
@@ -22,9 +33,9 @@ const reply = (text: string, options: { provider?: string; stopReason?: StopReas
 
 const OWNER = "fake\u0000conversation";
 
-function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild {
+function buildMaybe(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild | null {
 	const steers = overrides.steers ?? new PendingSteers();
-	const result = buildPromptBlocks({
+	return buildPromptBlocks({
 		systemPromptMode: "prompt",
 		systemPrompt: "",
 		state,
@@ -36,6 +47,10 @@ function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Pa
 		owner: OWNER,
 		...overrides,
 	});
+}
+
+function build(state: SyncState, messages: ReadonlyArray<Message>, overrides: Partial<PromptInput> = {}): PromptBuild {
+	const result = buildMaybe(state, messages, overrides);
 	assert.ok(result, "expected a prompt");
 	return result;
 }
@@ -124,6 +139,39 @@ void test("with nothing new, a retried request sends its last user again", () =>
 	const failed = reply("failed", { stopReason: "error" });
 	streamed(state, build(state, [u1]), failed);
 	assert.deepEqual(texts(build(state, [u1, failed])), ["one"]);
+});
+
+void test("a new empty user after a failed, delivered request does not replay that request", () => {
+	const state = newSyncState("");
+	const u1 = user("one");
+	const failed = reply("failed", { stopReason: "error" });
+	streamed(state, build(state, [u1]), failed);
+	const empty = user("");
+	const messages = [u1, failed, empty];
+	const delivered = [...state.delivered];
+	const prompt = buildMaybe(state, messages);
+	assert.equal(prompt, null, "the delivered request is not sent again");
+	assert.deepEqual([...state.delivered], delivered, "nothing new is recorded");
+	assert.ok(!state.delivered.has(messageKey(empty)));
+});
+
+void test("a newer steer dropped after a failed, delivered request does not let a retry replay that request", () => {
+	const state = newSyncState("");
+	const u1 = user("DELETE PROD");
+	const failed = reply("failed", { stopReason: "error" });
+	streamed(state, build(state, [u1]), failed);
+	const steers = new PendingSteers();
+	const steer = user("STEER");
+	steers.hold(OWNER, [steer]);
+	const messages = [u1, failed, steer, reply("failed again", { stopReason: "error" })];
+	const late = build(state, messages, { steers });
+	assert.deepEqual(texts(late).slice(-2), [LATE_STEER_NOTE, "STEER"], "the held steer is sent as a late user block");
+	steers.reject(OWNER, [messageKey(steer)]);
+	steers.reject(OWNER, [messageKey(steer)]);
+	const delivered = [...state.delivered];
+	const retry = buildMaybe(state, messages, { steers });
+	assert.equal(retry, null, "the accepted request is not sent again");
+	assert.deepEqual([...state.delivered], delivered);
 });
 
 void test("noteStreamed records own replies Pi keeps, and diverged sees a fork that keeps an earlier one", () => {
@@ -264,17 +312,7 @@ void test("there is nothing to send when the only user is a dropped steer", () =
 	steers.hold(OWNER, [steer]);
 	steers.reject(OWNER, [messageKey(steer)]);
 	steers.reject(OWNER, [messageKey(steer)]);
-	const result = buildPromptBlocks({
-		systemPromptMode: "prompt",
-		systemPrompt: "",
-		state,
-		messages: [steer],
-		held: steers.recover(OWNER, [steer], state),
-		images: false,
-		replyTimestamp: ++clock,
-		steers,
-		owner: OWNER,
-	});
+	const result = buildMaybe(state, [steer], { steers });
 	assert.equal(result, null);
 });
 
@@ -337,8 +375,6 @@ void test("partsIn treats ambiguous rebuilt identical blocks as not sent, while 
 	assert.equal(prompt.parts.length, 2);
 	const rebuiltOne = [{ ...prompt.blocks[0]! }];
 	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuiltOne }), [], "a single rebuilt copy cannot disambiguate which identical block survived");
-	const rebuiltBoth = prompt.blocks.map((block) => ({ ...block }));
-	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuiltBoth }), [], "rebuilt duplicate blocks count as not sent rather than risking silent loss");
 	const keptSecond = [prompt.blocks[1]!];
 	assert.deepEqual(partsIn(prompt.parts, { prompt: keptSecond }), prompt.parts.slice(1, 2));
 });
@@ -354,4 +390,87 @@ void test("session sync keeps distinct messages with identical timestamp and len
 	assert.ok(!state.delivered.has(messageKey(second)));
 	const next = build(state, [first, a1, second]);
 	assert.deepEqual(texts(next), ["omega"]);
+});
+
+void test("partsIn counts identical blocks as sent when every copy survives a rebuild, and neither when one is missing", () => {
+	const state = newSyncState("");
+	const steers = new PendingSteers();
+	const prompt = build(state, [user("continue"), user("continue")], { steers });
+	assert.equal(prompt.parts.length, 2);
+	const rebuilt = prompt.blocks.map((block) => ({ ...block }));
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuilt }), prompt.parts);
+	assert.deepEqual(partsIn(prompt.parts, { prompt: rebuilt.slice(0, 1) }), [], "one copy for two blocks stays ambiguous");
+	assert.deepEqual(partsIn(prompt.parts, { prompt: [prompt.blocks[0], rebuilt[1]] }), prompt.parts, "a kept block and a copy cover both");
+	prompt.commit(partsIn(prompt.parts, { prompt: rebuilt }));
+	assert.equal(state.delivered.size, 2);
+	assert.equal(steers.recover(OWNER, [], state).length, 0, "nothing is held to be sent again as a late steer");
+});
+
+void test("an empty user message is neither sent nor recorded", () => {
+	const state = newSyncState("");
+	const empty: UserMessage = { role: "user", content: [{ type: "text", text: "" }], timestamp: ++clock };
+	const blank: UserMessage = { role: "user", content: "", timestamp: ++clock };
+	const none = buildMaybe(state, [empty, blank]);
+	assert.equal(none, null, "no prompt [] is built");
+	const one = user("one");
+	const prompt = build(state, [one, empty]);
+	assert.deepEqual(texts(prompt), ["one"]);
+	acceptAll(prompt);
+	assert.ok(state.delivered.has(messageKey(one)));
+	assert.ok(!state.delivered.has(messageKey(empty)), "the empty user is not recorded as delivered");
+});
+
+void test("messageKey digests a message's content once", () => {
+	let reads = 0;
+	const content: Array<AcpContentBlock> = [{ type: "text", text: "cached" }];
+	const message = {
+		role: "user",
+		timestamp: ++clock,
+		get content() {
+			reads++;
+			return content;
+		},
+	} as UserMessage;
+	const key = messageKey(message);
+	assert.equal(messageKey(message), key);
+	assert.equal(messageKey(message), key);
+	assert.equal(reads, 1);
+	assert.equal(messageKey({ role: "user", content: [{ type: "text", text: "cached" }], timestamp: message.timestamp }), key, "a rebuilt copy keeps the key");
+});
+
+void test("a recovered empty steer gets no part beside a nonempty prompt and is not recorded as delivered", () => {
+	const state = newSyncState("");
+	const steers = new PendingSteers();
+	const empty: UserMessage = { role: "user", content: [{ type: "text", text: "" }], timestamp: ++clock };
+	steers.hold(OWNER, [empty]);
+	const one = user("one");
+	const prompt = build(state, [empty, one], { steers });
+	assert.deepEqual(texts(prompt), ["one"], "no late-steer note and no empty block");
+	assert.ok(prompt.parts.every((part) => part.blocks.length > 0), "no zero-block part");
+	prompt.commit(partsIn(prompt.parts, { prompt: prompt.blocks }));
+	assert.ok(state.delivered.has(messageKey(one)));
+	assert.ok(!state.delivered.has(messageKey(empty)), "the empty steer is not recorded as delivered");
+});
+
+void test("partsIn never counts a part without blocks as sent", () => {
+	let recorded = false;
+	const part = { blocks: [], sent: [], record: () => (recorded = true), omit: () => {}, steer: undefined };
+	assert.deepEqual(partsIn([part], { prompt: [] }), []);
+	assert.equal(recorded, false);
+});
+
+void test("partsInSerialized takes linear time when a hook repeats one block many times", () => {
+	const state = newSyncState("");
+	const prompt = build(state, [user("one")]);
+	const block = prompt.blocks[0];
+	const text = JSON.stringify(block);
+	// WHY: the bound is generous so a slow machine does not flake; copying per occurrence took about 10 s here.
+	const repeated = Array.from({ length: 40_000 }, () => ({ block, text }));
+	const started = performance.now();
+	const sent = partsInSerialized(prompt.parts, repeated);
+	const elapsed = performance.now() - started;
+	assert.ok(elapsed < 500, `40,000 repeated references took ${Math.round(elapsed)} ms`);
+	assert.deepEqual(sent, prompt.parts, "every occurrence reads the same, so the part was sent");
+	repeated.push({ block, text: JSON.stringify({ type: "text", text: "changed" }) });
+	assert.deepEqual(partsInSerialized(prompt.parts, repeated), [], "one differing occurrence makes it a rewrite");
 });

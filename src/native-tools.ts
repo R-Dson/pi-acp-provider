@@ -7,13 +7,17 @@
  * agent's final report of the call and returns it, and then calls the provider
  * again, which continues the same ACP turn. The tool hides its own declaration
  * (`prepareLoadout`), so no model is ever offered it.
+ *
+ * WHY: a row Pi waits on is ended early, with the agent's report so far, when the agent calls one of
+ * Pi's own tools meanwhile: Pi can only run that call once the row returns, and the agent waits on it.
+ * Later reports of the call are not shown; the stored result says it was still running.
  */
 
 import { generateDiffString, renderDiff } from "@earendil-works/pi-coding-agent";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { isRecord } from "./acp.ts";
+import { isFinalStatus, isRecord } from "./acp.ts";
 import type { AcpToolContent, AcpToolDiff, AcpToolLocation, ToolCallStatus } from "./acp.ts";
 
 export const ACP_TOOL_NAME = "acp_tool";
@@ -31,6 +35,8 @@ export type AcpToolDetails = {
 	status: ToolCallStatus | "unknown";
 	diffs: Array<{ path: string; diff: string; created: boolean }>;
 	output: string;
+	/** The row was ended before the agent finished the call, so Pi could run one of its own tools. */
+	handedOff?: true;
 };
 
 /** What the agent last reported about one call. */
@@ -38,6 +44,8 @@ export interface AcpToolState {
 	status: ToolCallStatus | undefined;
 	content: AcpToolContent;
 	rawOutput: unknown;
+	/** Set when the row was ended early for a Pi tool call (see the header). */
+	handedOff?: true;
 }
 
 /** Resolves a mirrored call: its final state once the agent reports one, streaming partial states before. */
@@ -47,22 +55,8 @@ export type AwaitTool = (
 	onPartial: (state: AcpToolState) => void,
 ) => Promise<AcpToolState>;
 
-const MAX_INPUT_CHARS = 4000;
 const MAX_OUTPUT_CHARS = 64_000;
 const COLLAPSED_LINES = 12;
-
-/** `rawInput` for the transcript, dropped when too large to be worth keeping. */
-export function compactInput<T>(rawInput: T): T | undefined {
-	if (rawInput === undefined) {
-		return undefined;
-	}
-	try {
-		const json = JSON.stringify(rawInput);
-		return json !== undefined && json.length <= MAX_INPUT_CHARS ? rawInput : undefined;
-	} catch {
-		return undefined;
-	}
-}
 
 function formatJson(value: unknown): string {
 	try {
@@ -127,19 +121,24 @@ function toDetailDiff(diff: AcpToolDiff): AcpToolDetails["diffs"][number] {
 /** The tool result Pi stores: text for any model that later reads the transcript, details for the renderers. */
 export function toToolResult(state: AcpToolState, partial = false) {
 	const output = cap(state.content.text.join("\n") || rawOutputText(state.rawOutput));
+	const stillRunning = !partial && state.handedOff === true && !isFinalStatus(state.status);
 	const details: AcpToolDetails = {
 		status: state.status ?? "unknown",
 		diffs: state.content.diffs.map(toDetailDiff),
 		output,
+		...(stillRunning && { handedOff: true as const }),
 	};
 	const lines = [
 		...state.content.diffs.map((diff) => `${diff.oldText === null ? "created" : "edited"} ${diff.path}`),
 		...(output ? [output] : []),
+		...(stillRunning ? [HANDED_OFF_NOTE] : []),
 	];
 	const failed = !partial && state.status === "failed";
 	const text = lines.join("\n") || (failed ? "The agent reported this tool call as failed." : "Done.");
 	return { content: [{ type: "text" as const, text }], details, ...(failed && { isError: true }) };
 }
+
+const HANDED_OFF_NOTE = "[The agent was still running this tool call when Pi took over to run one of its own tools; this is its output so far.]";
 
 type Theme = Parameters<NonNullable<ToolDefinition["renderCall"]>>[1];
 
@@ -198,6 +197,9 @@ export function createAcpToolDefinition(awaitTool: AwaitTool) {
 			}
 			if (!isPartial && details.status === "failed" && parts.length === 0) {
 				parts.push(theme.fg("error", "failed"));
+			}
+			if (!isPartial && details.handedOff) {
+				parts.push(theme.fg("muted", "(still running when Pi took over)"));
 			}
 			return new Text(parts.join("\n"), 0, 0);
 		},

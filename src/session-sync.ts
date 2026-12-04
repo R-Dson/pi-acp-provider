@@ -1,23 +1,8 @@
 import type { AssistantMessage, Message, UserMessage } from "@earendil-works/pi-ai";
-import { isRecord } from "./acp.ts";
 import type { SystemPromptMode } from "./config.ts";
 import { ACP_PROVIDER_ID } from "./models.ts";
-import { messageKey, stableJson, tagged, transcriptOf, userBlocks } from "./transcript.ts";
+import { messageKey, tagged, transcriptOf, userBlocks } from "./transcript.ts";
 import type { AcpContentBlock } from "./transcript.ts";
-
-export type KeyOf = (message: Message) => string;
-
-/** Per-turn memoizer so history messages are hashed once instead of repeatedly across sync checks. */
-export function createKeyCache(): KeyOf {
-	const cache = new Map<Message, string>();
-	return (message) => {
-		let key = cache.get(message);
-		if (key === undefined) {
-			cache.set(message, (key = messageKey(message)));
-		}
-		return key;
-	};
-}
 
 export const MAX_STEER_REJECTIONS = 2;
 
@@ -111,8 +96,8 @@ function isOwn(state: SyncState, message: Message, key: string): boolean {
 	return message.role === "user" && state.delivered.has(key);
 }
 
-export function diverged(state: SyncState, messages: ReadonlyArray<Message>, keyOf: KeyOf = messageKey): boolean {
-	if (state.first !== undefined && messages[0] && keyOf(messages[0]) !== state.first) {
+export function diverged(state: SyncState, messages: ReadonlyArray<Message>): boolean {
+	if (state.first !== undefined && messages[0] && messageKey(messages[0]) !== state.first) {
 		return true;
 	}
 	const hasReply = (timestamp: number): boolean =>
@@ -123,13 +108,13 @@ export function diverged(state: SyncState, messages: ReadonlyArray<Message>, key
 	if (state.lastStreamed !== undefined && !hasReply(state.lastStreamed)) {
 		return true;
 	}
-	const keys = new Set(messages.map(keyOf));
+	const keys = new Set(messages.map(messageKey));
 	return [...state.kept].some((key) => !keys.has(key));
 }
 
-export function keepConfirmed(state: SyncState, messages: ReadonlyArray<Message>, keyOf: KeyOf = messageKey): void {
+export function keepConfirmed(state: SyncState, messages: ReadonlyArray<Message>): void {
 	for (const message of messages) {
-		const key = keyOf(message);
+		const key = messageKey(message);
 		if (state.delivered.has(key) || state.shown.has(key)) {
 			state.kept.add(key);
 		}
@@ -195,8 +180,8 @@ export class PendingSteers {
 	}
 
 	/** WARN: dropped steers stay listed, unsent, so that they stay out of history seeds as well. */
-	recover(owner: string, messages: ReadonlyArray<Message>, state: SyncState, keyOf: KeyOf = messageKey): Array<PendingSteer> {
-		const branch = new Set(messages.map(keyOf));
+	recover(owner: string, messages: ReadonlyArray<Message>, state: SyncState): Array<PendingSteer> {
+		const branch = new Set(messages.map(messageKey));
 		const kept = (this.#byOwner.get(owner) ?? []).filter((steer) => branch.has(steer.key) && !state.delivered.has(steer.key));
 		this.#byOwner.set(owner, kept);
 		return kept;
@@ -209,7 +194,7 @@ export class PendingSteers {
 
 export interface PromptPart {
 	blocks: Array<AcpContentBlock>;
-	/** WHY: fixed before an `onPayload` hook can change the blocks, so `partsIn` can see a rewrite. */
+	/** WHY: fixed before an `onPayload` hook can change the blocks, so `partsInSerialized` can see a rewrite. */
 	sent: Array<string>;
 	record: () => void;
 	omit: () => void;
@@ -220,34 +205,62 @@ function promptPart(blocks: Array<AcpContentBlock>, record: () => void, options:
 	return { blocks, sent: blocks.map((block) => JSON.stringify(block)), record, omit: options.omit ?? (() => {}), steer: options.steer };
 }
 
+/** A block of a prompt as the agent got it: the object it was serialized from, if known, and the text of that pass. */
+export interface SentBlock {
+	block: unknown;
+	text: string | undefined;
+}
+
 /**
+ * The parts of `parts` that the sent `prompt` carries.
  * WHY: an `onPayload` hook may keep, rebuild or rewrite blocks. A kept block is the same object and must
- * be unchanged; a rebuilt one is matched by value only when no other block of the prompt has that value,
- * since it cannot tell which of two identical blocks it stands for.
+ * be unchanged; rebuilt ones are matched by value only when the payload has exactly as many copies of a
+ * value as the prompt has blocks of it that were not kept, since a copy cannot tell which of several
+ * identical blocks it stands for. When every copy survives, identical blocks are interchangeable.
  * WARN: a part a hook rewrote, or an ambiguous one, counts as not sent: wrongly sending again is
  * recoverable, wrongly recording delivery loses the content.
+ * WARN: `text` must come from the one serialization that was sent; a block serialized again (a stateful
+ * `toJSON`) may read differently.
  */
-export function partsIn(parts: ReadonlyArray<PromptPart>, payload: unknown): Array<PromptPart> {
-	const prompt: Array<unknown> = isRecord(payload) && Array.isArray(payload.prompt) ? payload.prompt : [];
+export function partsInSerialized(parts: ReadonlyArray<PromptPart>, prompt: ReadonlyArray<SentBlock>): Array<PromptPart> {
 	const ours = new Set<unknown>(parts.flatMap((part) => part.blocks));
-	const kept = new Set<unknown>();
-	const rebuilt = new Map<string, number>();
-	for (const block of prompt) {
-		if (ours.has(block)) {
-			kept.add(block);
-		} else {
-			const text = stableJson(block);
+	// WHY: a kept block is unchanged only if every occurrence reads the same, so the first text and whether
+	// any later one differs say as much as the full list, in time linear in the prompt.
+	const kept = new Map<unknown, { text: string | undefined; same: boolean }>();
+	const rebuilt = new Map<string | undefined, number>();
+	for (const { block, text } of prompt) {
+		if (!ours.has(block)) {
 			rebuilt.set(text, (rebuilt.get(text) ?? 0) + 1);
+		} else {
+			const seen = kept.get(block);
+			if (seen === undefined) {
+				kept.set(block, { text, same: true });
+			} else if (seen.text !== text) {
+				seen.same = false;
+			}
 		}
 	}
-	const owners = new Map<string, number>();
-	for (const text of parts.flatMap((part) => part.sent)) {
-		owners.set(text, (owners.get(text) ?? 0) + 1);
+	const keptUnchanged = (block: AcpContentBlock, text: string): boolean => {
+		const seen = kept.get(block);
+		return seen !== undefined && seen.same && seen.text === text;
+	};
+	const missing = new Map<string, number>();
+	for (const part of parts) {
+		part.blocks.forEach((block, index) => {
+			const text = part.sent[index] ?? "";
+			if (!keptUnchanged(block, text)) {
+				missing.set(text, (missing.get(text) ?? 0) + 1);
+			}
+		});
 	}
 	return parts.filter((part) =>
+		part.blocks.length > 0 &&
 		part.blocks.every((block, index) => {
-			const text = part.sent[index];
-			return text !== undefined && (kept.has(block) ? stableJson(block) === text : owners.get(text) === 1 && rebuilt.get(text) === 1);
+			const text = part.sent[index] ?? "";
+			if (kept.has(block)) {
+				return keptUnchanged(block, text);
+			}
+			return rebuilt.get(text) === missing.get(text);
 		}),
 	);
 }
@@ -264,14 +277,13 @@ export interface PromptInput {
 	replyTimestamp: number;
 	steers: PendingSteers;
 	owner: string;
-	keyOf?: KeyOf;
 }
 
 export interface PromptBuild {
 	parts: Array<PromptPart>;
 	blocks: Array<AcpContentBlock>;
 	/**
-	 * WARN: run it only once the agent accepts the prompt, with the parts `partsIn` found in the sent
+	 * WARN: run it only once the agent accepts the prompt, with the parts `partsInSerialized` found in the sent
 	 * payload; until then the build has changed no state, so a rejected prompt is retried in full.
 	 */
 	commit: (sent: ReadonlyArray<PromptPart>) => void;
@@ -279,7 +291,6 @@ export interface PromptBuild {
 
 export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 	const { systemPromptMode, systemPrompt, state, messages, held, images, replyTimestamp, steers, owner } = input;
-	const keyOf = input.keyOf ?? createKeyCache();
 	const tail = messages.slice(tailStart(messages));
 	const users = requestUsers(messages);
 	const parts: Array<PromptPart> = [];
@@ -290,7 +301,9 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		parts.push(promptPart([tagged("system-instructions", systemPrompt, intro)], () => (state.systemPrompt = systemPrompt)));
 	}
 	const heldKeys = new Set(held.map((steer) => steer.key));
-	const late = held.filter((steer) => !isDropped(steer));
+	const isHeld = (candidate: Message): boolean => heldKeys.has(messageKey(candidate));
+	// WHY: a steer or user with nothing to send (empty text) has no block to carry it, so it is never recorded as delivered.
+	const late = held.filter((steer) => !isDropped(steer) && userBlocks(steer.message, images).length > 0);
 	const requestUserSet = new Set<Message>(users);
 	const history = messages.slice(0, messages.length - tail.length);
 	const anchorIndex = state.anchor === undefined ? -1 : history.findLastIndex((candidate) => candidate.role === "assistant" && candidate.timestamp === state.anchor);
@@ -300,7 +313,7 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		if (requestUserSet.has(candidate)) {
 			return false;
 		}
-		const key = keyOf(candidate);
+		const key = messageKey(candidate);
 		return !heldKeys.has(key) && !isOwn(state, candidate, key);
 	});
 	let heldHistory = history.length;
@@ -313,10 +326,10 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 				[tagged("conversation-history", transcript, intro)],
 				() => {
 					for (const seen of unseen) {
-						state.seeded.add(keyOf(seen));
+						state.seeded.add(messageKey(seen));
 					}
 					for (const seen of shown) {
-						state.shown.add(keyOf(seen));
+						state.shown.add(messageKey(seen));
 					}
 				},
 				// WHY: the anchor must stay before history the session never got, or later prompts skip it.
@@ -331,17 +344,22 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		const record = (): void => steers.deliver(owner, state, [steer.key]);
 		parts.push(promptPart(userBlocks(steer.message, images), record, { steer: steer.key }));
 	}
-	const sendable = users.filter((user) => !heldKeys.has(keyOf(user)));
-	const fresh = sendable.filter((user) => !state.delivered.has(keyOf(user)));
-	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough.
-	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : sendable.slice(-1);
+	const sendable = users.filter((user) => !isHeld(user) && userBlocks(user, images).length > 0);
+	const fresh = sendable.filter((user) => !state.delivered.has(messageKey(user)));
+	// WHY: with nothing new, the request is Pi retrying the last one; a recovered steer is new enough. It is
+	// a retry only when the newest user, held steers included, was already delivered: a newer user with
+	// nothing to send (empty text, or a dropped steer) is a new request, and must not replay the delivered
+	// one, which may have had side effects.
+	const newest = users.at(-1);
+	const retried = newest !== undefined && !isHeld(newest) && state.delivered.has(messageKey(newest)) ? [newest] : [];
+	const sentUsers = fresh.length > 0 || late.length > 0 ? fresh : retried;
 	if (sentUsers.length === 0 && late.length === 0) {
 		return null;
 	}
 	for (const user of sentUsers) {
 		// WHY: once the agent answers, a user the hook left out falls behind the reply and would reach the
 		// next prompt only as history; held, it goes as a late user block instead.
-		const key = keyOf(user);
+		const key = messageKey(user);
 		const omit = (): void => steers.hold(owner, [user]);
 		parts.push(promptPart(userBlocks(user, images), () => state.delivered.add(key), { omit }));
 	}
@@ -353,7 +371,7 @@ export function buildPromptBlocks(input: PromptInput): PromptBuild | null {
 		if (newestOwn) {
 			state.anchor = newestOwn.timestamp;
 		}
-		state.first = messages[0] ? keyOf(messages[0]) : undefined;
+		state.first = messages[0] ? messageKey(messages[0]) : undefined;
 		state.ownStamps.add(replyTimestamp);
 	};
 	return { parts, blocks: parts.flatMap((part) => part.blocks), commit };

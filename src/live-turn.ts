@@ -9,8 +9,9 @@ import type { AcpAgentConfig } from "./config.ts";
 import { addUsage, failTurn, finishTurn, zeroUsage } from "./message-writer.ts";
 import type { MessageWriter } from "./message-writer.ts";
 import type { McpCallResult } from "./mcp-server.ts";
-import { ACP_TOOL_NAME, compactInput } from "./native-tools.ts";
+import { ACP_TOOL_NAME } from "./native-tools.ts";
 import type { AcpToolArgs, AcpToolState, AwaitTool } from "./native-tools.ts";
+import { compactInput, redactTitle } from "./redact.ts";
 import { MAX_STEER_REJECTIONS, noteStreamed } from "./session-sync.ts";
 import type { PendingSteers, SyncState } from "./session-sync.ts";
 
@@ -107,6 +108,34 @@ interface LiveTurnSetup {
 	onRawUpdate: ((params: unknown) => void) | undefined;
 }
 
+/**
+ * A Pi request continuing a live turn, linked to the one it took over from.
+ * `done` once it stopped waiting, so that it is never handed the turn back.
+ */
+export class Continuation {
+	readonly previous: Continuation | undefined;
+	#done = false;
+
+	constructor(previous: Continuation | undefined) {
+		this.previous = previous;
+	}
+
+	get done(): boolean {
+		return this.#done;
+	}
+
+	/** Marks the request as no longer waiting, whether it attached, was aborted or was superseded. */
+	end(): void {
+		this.#done = true;
+	}
+}
+
+/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
+interface SteeringRequest {
+	readonly steers: ReadonlyArray<UserMessage>;
+	readonly steered: Promise<boolean>;
+}
+
 interface TurnHost {
 	pendingSteers: PendingSteers;
 	syncOf: (turn: LiveTurn) => SyncState | undefined;
@@ -124,6 +153,27 @@ export function piToolRef(toolName: string | undefined, title: string | undefine
 		}
 	}
 	return undefined;
+}
+
+/** Whether a reported call names Pi's tool `name`, by a structured identity or its title. */
+function namesTool(entry: ToolEntry, name: string): boolean {
+	if (piToolRef(undefined, entry.title) === name) {
+		return true;
+	}
+	return entry.identities.some((identity) => typeof identity === "string" && PI_TOOL_NAME.exec(identity)?.[1] === name);
+}
+
+/**
+ * The one row an agent reported for this call under the tool's bare name (`echo`), with no structured identity.
+ * WHY: such a report names no tool in a form `namesTool` knows; it is taken for the call only with equal, non-empty
+ * arguments and when no other row qualifies, since input alone (`{}`, or a row with another title) matches unrelated rows.
+ */
+function plainReport(entries: ReadonlyArray<ToolEntry>, name: string, args: JsonObject): ToolEntry | undefined {
+	if (Object.keys(args).length === 0) {
+		return undefined;
+	}
+	const plain = entries.filter((entry) => entry.identities.length === 0 && entry.title?.trim() === name && sameJson(entry.rawInput, args));
+	return plain.length === 1 ? plain[0] : undefined;
 }
 
 function notifyWaiters(entry: ToolEntry, force = false): void {
@@ -162,7 +212,7 @@ export class LiveTurn {
 	#unbindAbort: (() => void) | undefined = undefined;
 	/** Events that arrived while no Pi message was attached (Pi was running tools). */
 	#buffer: Array<TurnEvent> = [];
-	#attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void } | null = null;
+	#attached: { consume: (event: TurnEvent) => void; finish: (outcome: TurnOutcome) => void; displace: () => void } | null = null;
 	#outcome: TurnOutcome | null = null;
 	/** Whether a `session/prompt` of this turn is in flight. */
 	#running = false;
@@ -188,6 +238,10 @@ export class LiveTurn {
 	#contextUsed: number | undefined = undefined;
 	/** Told to the user when the turn ends in an error, after the error itself. */
 	#notice: string | undefined = undefined;
+	/** A token of the newest Pi request continuing this turn: only that one may attach once its awaits resume. */
+	#continuation: Continuation | undefined = undefined;
+	/** The `_session/steering` request a continuation has out, and whether the agent took its steers. */
+	#steeringRequest: SteeringRequest | undefined = undefined;
 
 	constructor(setup: LiveTurnSetup, host: TurnHost) {
 		this.key = setup.key;
@@ -223,6 +277,16 @@ export class LiveTurn {
 		return this.#piCalls.has(toolCallId);
 	}
 
+	/** How many Pi tool calls still wait for Pi's result. */
+	get pendingPiCalls(): number {
+		return this.#piCalls.size;
+	}
+
+	/** Whether the turn ended: its last prompt settled and no queued prompt took over. */
+	get hasEnded(): boolean {
+		return this.#outcome !== null;
+	}
+
 	/**
 	 * Structured identities reported for an unfinished agent tool call of this turn, or `undefined`
 	 * when no matching active call exists.
@@ -233,6 +297,69 @@ export class LiveTurn {
 			return undefined;
 		}
 		return entry.identities;
+	}
+
+	/**
+	 * Registers a Pi request continuing this turn as the newest one.
+	 * WHY: claimed before the steering await, so an older request that resumes after a newer one
+	 * attached ends itself instead of displacing the newer writer.
+	 */
+	beginContinuation(): Continuation {
+		const continuation = new Continuation(this.#continuation);
+		this.#continuation = continuation;
+		return continuation;
+	}
+
+	/** Whether `continuation` is the newest Pi request continuing this turn. */
+	isNewestContinuation(continuation: Continuation): boolean {
+		return this.#continuation === continuation;
+	}
+
+	/**
+	 * Ends a continuation that `signal` aborted while it waited, before it handed anything over.
+	 * WHY: only that request was aborted. An older one still waiting on the same steering answer takes
+	 * the turn back and goes on with it; the turn is cancelled only when no request is left to continue it.
+	 */
+	abortContinuation(continuation: Continuation): void {
+		continuation.end();
+		if (this.#continuation === continuation) {
+			let survivor = continuation.previous;
+			while (survivor?.done) {
+				survivor = survivor.previous;
+			}
+			this.#continuation = survivor;
+		}
+		if (this.#continuation === undefined) {
+			this.controller.abort();
+		}
+	}
+
+	/** The `_session/steering` request a continuation has out, if any. */
+	get steeringRequest(): SteeringRequest | undefined {
+		return this.#steeringRequest;
+	}
+
+	/**
+	 * Sends `steers` with `send` as the turn's one outstanding steering request.
+	 * WARN: the shared request is cleared when it settles, not when the continuation that sent it resumes:
+	 * that one may be aborted meanwhile, and a request left out would wedge later continuations.
+	 */
+	startSteeringRequest(steers: ReadonlyArray<UserMessage>, send: () => Promise<boolean>): SteeringRequest {
+		// WHY: the closure captures the request before it is constructed below, so it cannot take an initializer.
+		// oxlint-disable-next-line prefer-const
+		let request: SteeringRequest | undefined;
+		const steered = (async () => {
+			try {
+				return await send();
+			} finally {
+				if (this.#steeringRequest === request) {
+					this.#steeringRequest = undefined;
+				}
+			}
+		})();
+		request = { steers, steered };
+		this.#steeringRequest = request;
+		return request;
 	}
 
 	/**
@@ -294,14 +421,12 @@ export class LiveTurn {
 			return Promise.resolve(cancelled);
 		}
 		// The agent's own report of this call is shown by Pi's tool row instead.
-		for (const entry of [...this.#tools.values()].reverse()) {
-			if (entry.piOwned || isFinalStatus(entry.state.status)) {
-				continue;
-			}
-			if (piToolRef(undefined, entry.title) === name || sameJson(entry.rawInput, args)) {
-				entry.piOwned = true;
-				break;
-			}
+		// WARN: only a row that names this tool may be claimed; input alone (often `{}`) matches unrelated rows.
+		const open = [...this.#tools.values()].reverse().filter((entry) => !entry.piOwned && !isFinalStatus(entry.state.status));
+		const naming = open.filter((entry) => namesTool(entry, name));
+		const report = naming.find((entry) => sameJson(entry.rawInput, args)) ?? naming[0] ?? plainReport(open, name, args);
+		if (report) {
+			report.piOwned = true;
 		}
 		// A mirrored row Pi is waiting on would block it from running this call, which the agent waits on.
 		for (const entry of this.#tools.values()) {
@@ -310,6 +435,8 @@ export class LiveTurn {
 			}
 			if (entry.piOwned) {
 				entry.state = { ...entry.state, status: "completed", content: { ...emptyToolContent(), text: [`Handed to Pi as ${name}.`] } };
+			} else {
+				entry.state.handedOff = true;
 			}
 			notifyWaiters(entry, true);
 		}
@@ -351,7 +478,20 @@ export class LiveTurn {
 
 	/** Streams the turn into one Pi message until the next tool call or the end of the turn. */
 	attach(writer: MessageWriter, signal: AbortSignal | undefined): void {
+		// WHY: only one Pi message streams a turn; one it replaces would otherwise never end.
+		this.#attached?.displace();
 		this.#bindAbort(this.#outcome ? undefined : signal);
+		// WARN: a request aborted before it attaches (after its last await, before this call) ends here, with a running
+		// turn cancelled above: draining the buffer first could end it at a tool call buffered while Pi ran tools. A turn
+		// that already ended is dropped as `finish` would, so a retry of the same results cannot replay its buffer.
+		if (signal?.aborted) {
+			if (this.#outcome) {
+				this.#buffer.length = 0;
+				this.#host.onFinish(this);
+			}
+			writer.fail("aborted", "Request was aborted");
+			return;
+		}
 		let ended = false;
 		const endAt = (toolCall: ToolCall): void => {
 			ended = true;
@@ -378,7 +518,8 @@ export class LiveTurn {
 					return;
 				}
 				if (!this.#native) {
-					const title = entry.title ?? "tool";
+					// WHY: agents often title a shell call with its whole command line, credentials included.
+					const title = redactTitle(entry.title ?? "tool");
 					if (event.type === "tool_call") {
 						writer.append("text", `\n⚙️ Executing [${title}]...\n`);
 					}
@@ -400,13 +541,13 @@ export class LiveTurn {
 							...entry.args,
 							...(entry.args.locations && { locations: entry.args.locations.map((location) => ({ ...location })) }),
 						}
-					: { agent: this.agent.id, title: entry.title ?? "tool" };
+					: { agent: this.agent.id, title: redactTitle(entry.title ?? "tool") };
 				endAt({
 					type: "toolCall",
 					id,
 					name: ACP_TOOL_NAME,
 					// Built from parsed wire data, so JSON at runtime; `AcpToolArgs` only spells out its known fields.
-					// oxlint-disable-next-line quality/no-chained-type-assertions, typescript/no-unsafe-type-assertion
+					// oxlint-disable-next-line quality/no-chained-type-assertions typescript/no-unsafe-type-assertion
 					arguments: args as unknown as ToolCall["arguments"],
 				});
 			}
@@ -432,6 +573,14 @@ export class LiveTurn {
 			}
 			noteStreamed(this.#host.syncOf(this), writer.message);
 		};
+		const displace = (): void => {
+			if (ended) {
+				return;
+			}
+			ended = true;
+			this.#attached = null;
+			writer.fail("aborted", "Another request continued this ACP turn.");
+		};
 		for (let event = this.#buffer.shift(); event !== undefined && !ended; event = this.#buffer.shift()) {
 			consume(event);
 		}
@@ -442,7 +591,7 @@ export class LiveTurn {
 			finish(this.#outcome);
 			return;
 		}
-		this.#attached = { consume, finish };
+		this.#attached = { consume, finish, displace };
 	}
 
 	/** Waits for a mirrored tool call owned by this turn, or returns `undefined` if `toolCallId` is not owned here. */
@@ -456,7 +605,7 @@ export class LiveTurn {
 		}
 		// A Pi tool call already waits behind this row; end the row so Pi gets to it.
 		if (this.#buffer.some((event) => event.type === "pi_tool_call")) {
-			return Promise.resolve(entry.state);
+			return Promise.resolve({ ...entry.state, handedOff: true });
 		}
 		return new Promise((resolve, reject) => {
 			const waiter: ToolWaiter = {
@@ -531,14 +680,19 @@ export class LiveTurn {
 			if (event.rawInput !== undefined) {
 				entry.rawInput = event.rawInput;
 			}
-			entry.identities.push(...event.toolIdentities);
+			for (const identity of event.toolIdentities) {
+				const text = JSON.stringify(identity);
+				if (!entry.identities.some((known) => JSON.stringify(known) === text)) {
+					entry.identities.push(identity);
+				}
+			}
 			if (!entry.mirrored && piToolRef(event.toolName, entry.title)) {
 				entry.piOwned = true;
 			}
 			if (!entry.mirrored) {
-				const args: AcpToolArgs = entry.args ?? { agent: this.agent.id, title: entry.title ?? "tool" };
+				const args: AcpToolArgs = entry.args ?? { agent: this.agent.id, title: redactTitle(entry.title ?? "tool") };
 				if (event.title) {
-					args.title = event.title;
+					args.title = redactTitle(event.title);
 				}
 				if (event.kind) {
 					args.kind = event.kind;
@@ -546,6 +700,7 @@ export class LiveTurn {
 				if (event.locations?.length) {
 					args.locations = event.locations;
 				}
+
 				const input = compactInput(event.rawInput);
 				if (input !== undefined) {
 					args.input = input;
@@ -605,7 +760,13 @@ export class LiveTurn {
 			notifyWaiters(entry, true);
 		}
 		this.#settleAllPiCalls("The turn ended before Pi ran this tool.");
-		this.#attached?.finish(outcome);
+		if (this.#attached) {
+			this.#attached.finish(outcome);
+		} else if (this.controller.signal.aborted) {
+			// WHY: a cancelled turn is never continued, and with no request attached to report its end it would
+			// stay in the store until a later request for its key. One that ended on its own stays for that request.
+			this.#host.onFinish(this);
+		}
 	}
 }
 
@@ -651,6 +812,8 @@ export function createTurnStore(deps: Omit<TurnHost, "onFinish">) {
 				claims.delete(key);
 			}
 		},
+		/** Keys with a live turn or a setup claim: what may still refer to a served tool list. */
+		keysInUse: (): Set<string> => new Set([...lives.keys(), ...claims.keys()]),
 		publish(setup: LiveTurnSetup): LiveTurn {
 			const turn = new LiveTurn(setup, host);
 			lives.set(setup.key, turn);

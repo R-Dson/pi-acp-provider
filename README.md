@@ -73,7 +73,12 @@ Both the ACP `configOptions` model selector and the older `models` /
 `session/set_model` API are supported. If the agent exposes a `thought_level`
 option, Pi's thinking level (`shift+tab`, `--thinking`) is applied to it; levels
 the agent doesn't offer are hidden. Discovery never triggers `authMethod`
-sign-in; that waits for the first prompt.
+sign-in; that waits for the first prompt. To read each model's levels it
+switches models on a session of its own, never on one a conversation uses,
+and it switches to at most 12 models per refresh; the others get the default
+model's levels. A saved model id the agent now offers with a provider prefix
+added or removed (`m`, `vendor/m`, `proxy/vendor/m`) still selects it, but a
+different prefix (`a/m` for `b/m`) does not.
 
 Each model's context window starts at 128K. Once the agent reports its real
 window (`size` in an ACP `usage_update`) during a turn, the next model list
@@ -261,7 +266,20 @@ Global keys:
   updates. One ACP turn therefore spans several Pi messages. The row shows the
   ACP kind, title and locations; the result shows diffs (Pi's diff renderer),
   text output with live partial updates, and failures. Expand the row to see
-  the raw input and full output. `acp_tool` hides its own declaration, so no
+  the raw input and full output. The title and input are saved with the tool
+  call in Pi's session file, so values that look like credentials (the whole
+  value of `Authorization`, `Cookie` and API-key headers, bearer tokens,
+  `token=`/`api_key=`-style pairs including whole quoted values, also
+  across lines (a value whose quote never closes is redacted to the end),
+  secret-named fields such as `GITHUB_TOKEN`) are replaced with `[redacted]`
+  first, in the title as in the input; inputs over 4000 characters are not
+  kept, and are dropped before redaction; titles are cut to 4000 characters
+  before redaction, and a URL password the cut separates from its `@` is
+  redacted too. Tool titles shown inline (with
+  native rows off) are redacted the same way. If the agent calls one of Pi's tools while Pi
+  waits on a row, the row ends with the output so far and says the call was
+  still running, since Pi must return before it can run the agent's call.
+  `acp_tool` hides its own declaration, so no
   model is offered it; if it is not active (for example with a `--tools`
   allowlist), or with `nativeTools: false`, tool calls render inline as
   `⚙️ Executing [title]...` and `✓ title: <first line of output>`.
@@ -356,6 +374,7 @@ real agent or network is needed.
 - `src/session-sync.ts`: what each ACP session has seen, divergence checks, pending steers, and prompt building
 - `src/pi-tool-bridge.ts`: Pi tool calls from the MCP server, per-session tool wiring and nonces, and Pi tool permission checks
 - `src/native-tools.ts`: the `acp_tool` mirror tool that shows agent tool calls as Pi tool rows
+- `src/redact.ts`: redaction of credentials from tool titles and saved inputs
 - `src/config.ts`: settings, env resolution, and agent presets
 - `src/mcp-server.ts`, `src/mcp-relay.mjs`: Pi's MCP server (HTTP and stdio relay)
 - `src/transcript.ts`: Pi messages to ACP prompt blocks and history transcripts
