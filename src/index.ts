@@ -19,6 +19,32 @@ import type { PermissionPolicy } from "./provider.ts";
 
 type PermissionUi = Pick<ExtensionUIContext, "select">;
 
+/**
+ * Whether `error` is the one Pi's extension runtime throws from action methods before a session binds it.
+ * WHY: Pi offers no way to ask whether the runtime is bound, so its message is the only signal. The match
+ * is narrow on purpose: should Pi reword it, the error propagates again instead of hiding other failures.
+ */
+function isUnboundRuntime(error: unknown): boolean {
+	return error instanceof Error && error.message.startsWith("Extension runtime not initialized.");
+}
+
+/**
+ * Whether the mirror tool is active in Pi; `false` when this instance's runtime has no session.
+ * WHY: a host that shares one provider across its sessions (PI WEB) may keep the provider of an instance
+ * that is never bound, so `getActiveTools()` throws on every prompt. Tool activity then shows as inline text.
+ */
+function mirrorToolActive(pi: ExtensionAPI, log: ((message: string) => void) | undefined): boolean {
+	try {
+		return pi.getActiveTools().includes(ACP_TOOL_NAME);
+	} catch (error) {
+		if (!isUnboundRuntime(error)) {
+			throw error;
+		}
+		log?.("no session runtime; showing agent tool calls inline");
+		return false;
+	}
+}
+
 /** Asks the user via a select dialog; denies when no dialog-capable UI exists. */
 function interactivePolicy(getUi: () => PermissionUi | undefined): PermissionPolicy {
 	return async (request, { agent, signal }) => {
@@ -78,7 +104,7 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		storedModels: loadStoredModels(log),
 		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
-		nativeTools: () => config.nativeTools && pi.getActiveTools().includes(ACP_TOOL_NAME),
+		nativeTools: () => config.nativeTools && mirrorToolActive(pi, log),
 	});
 	pi.registerProvider(handle.provider);
 	if (config.nativeTools) {

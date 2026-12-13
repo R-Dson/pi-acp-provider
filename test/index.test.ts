@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import type { AssistantMessageEvent, Provider } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
-import { fakePath, storedModel, until } from "./helpers.ts";
+import { collect, fakePath, storedModel, until } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -14,8 +16,8 @@ interface FakeCommand {
 	handler: (args: string, ctx: unknown) => Promise<void>;
 }
 
-/** Minimal structural double of the ExtensionAPI surface the extension uses. */
-function makeFakePi() {
+/** Minimal structural double of the ExtensionAPI surface the extension uses; `activeTools` stands in for `getActiveTools`. */
+function makeFakePi(activeTools?: () => Array<string>) {
 	const providers: Array<unknown> = [];
 	const handlers = new Map<string, EventHandler>();
 	const commands = new Map<string, FakeCommand>();
@@ -24,7 +26,7 @@ function makeFakePi() {
 	const tools: Array<{ name: string; prepareLoadout?: (loadout: unknown) => { hiddenDeclarations?: ReadonlyArray<string> } | undefined }> = [];
 	const pi = {
 		registerTool: (tool: (typeof tools)[number]) => tools.push(tool),
-		getActiveTools: () => tools.map((tool) => tool.name),
+		getActiveTools: activeTools ?? (() => tools.map((tool) => tool.name)),
 		registerProvider: (provider: unknown) => providers.push(provider),
 		registerCommand: (name: string, options: FakeCommand) => commands.set(name, options),
 		sendUserMessage: (text: string) => sent.push(text),
@@ -173,3 +175,46 @@ void test("nativeTools: false keeps inline tool notices and registers no tool", 
 		acpExtension(pi);
 		assert.equal(tools.length, 0);
 	}));
+
+/** The last event of one prompt to the fake agent through the extension's provider, given Pi's `getActiveTools`. */
+async function promptWith(activeTools: (() => Array<string>) | undefined): Promise<AssistantMessageEvent | undefined> {
+	let last: AssistantMessageEvent | undefined;
+	await withSettings({ acp: { agents: { fake: { command: process.execPath, args: [fakePath] } } } }, async () => {
+		const { pi, providers, handlers } = makeFakePi(activeTools);
+		acpExtension(pi);
+		const provider = providers[0] as Provider;
+		const model = provider.getModels()[0];
+		assert.ok(model);
+		const context = normalizeContext({ messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }] });
+		try {
+			last = (await collect(provider.streamSimple(model, context, {}))).at(-1);
+		} finally {
+			handlers.get("session_shutdown")?.({}, {});
+		}
+	});
+	return last;
+}
+
+void test("with a bound runtime and the mirror tool active, agent tool calls become native tool calls", async () => {
+	const last = await promptWith(undefined);
+	assert.ok(last?.type === "done");
+	assert.equal(last.reason, "toolUse");
+});
+
+void test("without a session runtime, agent tool calls stay inline instead of failing the prompt", async () => {
+	const last = await promptWith(() => {
+		// The message Pi's extension runtime throws from action methods before a session binds it.
+		throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
+	});
+	assert.ok(last?.type === "done");
+	assert.equal(last.reason, "stop");
+	assert.ok(!last.message.content.some((block) => block.type === "toolCall"));
+});
+
+void test("any other error from getActiveTools still fails the prompt", async () => {
+	const last = await promptWith(() => {
+		throw new Error("This extension ctx is stale after session replacement or reload.");
+	});
+	assert.ok(last?.type === "error");
+	assert.match(last.error.errorMessage ?? "", /ctx is stale/);
+});
