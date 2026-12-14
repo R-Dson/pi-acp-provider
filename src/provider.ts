@@ -77,6 +77,13 @@ export interface AcpProviderOptions {
 	maxLineBytes?: number;
 	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
+	/**
+	 * Refuse conversation turns until `resetSession` names the workspace, instead of starting the agent in
+	 * the process directory. Isolated requests (summaries) still run there, without tools.
+	 * WHY: a host that shares one provider across its sessions (PI WEB) may never tell this instance a
+	 * session's workspace, and its process directory is not one (#8).
+	 */
+	requireWorkspace?: boolean;
 }
 
 export interface AcpProviderHandle {
@@ -170,6 +177,8 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		log,
 	});
 	let cwd = process.cwd();
+	/** Whether `cwd` is a workspace the host named; see `requireWorkspace`. */
+	let workspaceKnown = options.requireWorkspace !== true;
 	/** One client (and agent process) per agent, spawned on first use. */
 	const clients = new Map<string, AcpClient>();
 	/** What each ACP session has seen, by `turnKey(agent id, session id)`: session ids collide across agents. */
@@ -327,6 +336,13 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		}
 		if (streamOptions?.cacheRetention === "none") {
 			await runIsolated({ stream, writer, message, agent, modelId: target.modelId, model, context, streamOptions });
+			return;
+		}
+		if (!workspaceKnown) {
+			writer.fail(
+				"error",
+				`${agent.name} was not started: Pi has not told the ACP provider which workspace this session uses, and it will not run the agent in the process directory (${cwd}). See https://github.com/R-Dson/pi-acp-provider/issues/8.`,
+			);
 			return;
 		}
 		const conversationId = streamOptions?.sessionId ?? "";
@@ -697,6 +713,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		provider,
 		resetSession(nextCwd: string): void {
 			cwd = nextCwd;
+			workspaceKnown = true;
 			turns.abortAll();
 			pendingSteers.clear();
 			for (const client of clients.values()) {
