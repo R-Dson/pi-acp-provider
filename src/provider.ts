@@ -78,8 +78,8 @@ export interface AcpProviderOptions {
 	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
 	/**
-	 * Refuse conversation turns until `resetSession` names the workspace, instead of starting the agent in
-	 * the process directory. Isolated requests (summaries) still run there, without tools.
+	 * Refuse conversation turns and isolated requests (summaries) until `resetSession` names the workspace,
+	 * instead of starting the agent in the process directory. Model discovery still opens its session there.
 	 * WHY: a host that shares one provider across its sessions (PI WEB) may never tell this instance a
 	 * session's workspace, and its process directory is not one (#8).
 	 */
@@ -334,15 +334,17 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			writer.done("stop");
 			return;
 		}
-		if (streamOptions?.cacheRetention === "none") {
-			await runIsolated({ stream, writer, message, agent, modelId: target.modelId, model, context, streamOptions });
-			return;
-		}
+		// WHY: ahead of the isolated branch too: a summary opens its session in the same `cwd`, and an agent without
+		// `ownToolsOffMeta` keeps its built-in tools there (see `isolatedSetup`).
 		if (!workspaceKnown) {
 			writer.fail(
 				"error",
 				`${agent.name} was not started: Pi has not told the ACP provider which workspace this session uses, and it will not run the agent in the process directory (${cwd}). See https://github.com/R-Dson/pi-acp-provider/issues/8.`,
 			);
+			return;
+		}
+		if (streamOptions?.cacheRetention === "none") {
+			await runIsolated({ stream, writer, message, agent, modelId: target.modelId, model, context, streamOptions });
 			return;
 		}
 		const conversationId = streamOptions?.sessionId ?? "";

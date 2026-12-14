@@ -240,21 +240,26 @@ void test("any other error from getActiveTools still fails the prompt", async ()
 	assert.match(last.error.errorMessage ?? "", /ctx is stale/);
 });
 
-void test("before a session names the workspace, a prompt fails without opening an ACP session", async (t) => {
-	const gates = newGateDir(t);
-	// Any session/new would create the gate file and wait; the timeout ends the prompt should one be held.
-	const last = await promptWith({
-		activeTools: unboundRuntime,
-		streamOptions: { signal: AbortSignal.timeout(5000) },
-		env: { FAKE_HOLD_SESSION_N: "1", FAKE_GATE_DIR: gates },
+for (const [label, options] of [
+	["a prompt", {}],
+	["an isolated request", { cacheRetention: "none" }],
+] as const) {
+	void test(`before a session names the workspace, ${label} fails without opening an ACP session`, async (t) => {
+		const gates = newGateDir(t);
+		// Any session/new would create the gate file and wait; the timeout ends the request should one be held.
+		const last = await promptWith({
+			activeTools: unboundRuntime,
+			streamOptions: { signal: AbortSignal.timeout(5000), ...options },
+			env: { FAKE_HOLD_SESSION_N: "1", FAKE_GATE_DIR: gates },
+		});
+		assert.ok(last?.type === "error");
+		assert.match(last.error.errorMessage ?? "", /^fake was not started: Pi has not told the ACP provider which workspace/);
+		assert.ok(!existsSync(join(gates, "session-new-held")), "no session/new may reach the agent");
 	});
-	assert.ok(last?.type === "error");
-	assert.match(last.error.errorMessage ?? "", /^fake was not started: Pi has not told the ACP provider which workspace/);
-	assert.ok(!existsSync(join(gates, "session-new-held")), "no session/new may reach the agent");
-});
+}
 
-void test("an isolated request still runs before a session names the workspace", async () => {
-	const last = await promptWith({ activeTools: unboundRuntime, streamOptions: { cacheRetention: "none" } });
+void test("once a session names the workspace, an isolated request runs", async () => {
+	const last = await promptWith({ activeTools: unboundRuntime, workspace: tmpdir(), streamOptions: { cacheRetention: "none" } });
 	assert.ok(last?.type === "done");
 	assert.match(messageText(last.message), /^Hello world #\d+$/);
 });
