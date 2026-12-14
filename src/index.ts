@@ -105,6 +105,8 @@ export default function acpExtension(pi: ExtensionAPI): void {
 		...(!config.autoApproveTools && { permissionPolicy: interactivePolicy(() => ui) }),
 		// Without the active mirror tool, Pi would answer the tool calls with "not found".
 		nativeTools: () => config.nativeTools && mirrorToolActive(pi, log),
+		// The workspace is the cwd of the Pi session that `session_start` binds, never this process's.
+		requireWorkspace: true,
 	});
 	pi.registerProvider(handle.provider);
 	if (config.nativeTools) {

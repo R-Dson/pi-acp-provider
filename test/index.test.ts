@@ -1,13 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { AssistantMessageEvent, Provider } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, Provider, StreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
-import { collect, fakePath, storedModel, until } from "./helpers.ts";
+import { collect, fakePath, messageText, newGateDir, storedModel, until } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -176,18 +176,31 @@ void test("nativeTools: false keeps inline tool notices and registers no tool", 
 		assert.equal(tools.length, 0);
 	}));
 
-/** The last event of one prompt to the fake agent through the extension's provider, given Pi's `getActiveTools`. */
-async function promptWith(activeTools: (() => Array<string>) | undefined): Promise<AssistantMessageEvent | undefined> {
+/** How one prompt reaches the fake agent through the extension's provider. */
+interface PromptSetup {
+	/** Stands in for Pi's `getActiveTools`; the registered tools when omitted. */
+	activeTools?: () => Array<string>;
+	/** The cwd `session_start` reports; without it, no session ever starts. */
+	workspace?: string;
+	streamOptions?: StreamOptions;
+	env?: Record<string, string>;
+}
+
+/** The last event of one prompt to the fake agent through the extension's provider. */
+async function promptWith({ activeTools, workspace, streamOptions = {}, env = {} }: PromptSetup = {}): Promise<AssistantMessageEvent | undefined> {
 	let last: AssistantMessageEvent | undefined;
-	await withSettings({ acp: { agents: { fake: { command: process.execPath, args: [fakePath] } } } }, async () => {
+	await withSettings({ acp: { agents: { fake: { command: process.execPath, args: [fakePath], env } } } }, async () => {
 		const { pi, providers, handlers } = makeFakePi(activeTools);
 		acpExtension(pi);
+		if (workspace !== undefined) {
+			handlers.get("session_start")?.({ type: "session_start", reason: "startup" }, { cwd: workspace, hasUI: false });
+		}
 		const provider = providers[0] as Provider;
 		const model = provider.getModels()[0];
 		assert.ok(model);
 		const context = normalizeContext({ messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }] });
 		try {
-			last = (await collect(provider.streamSimple(model, context, {}))).at(-1);
+			last = (await collect(provider.streamSimple(model, context, streamOptions))).at(-1);
 		} finally {
 			handlers.get("session_shutdown")?.({}, {});
 		}
@@ -195,26 +208,53 @@ async function promptWith(activeTools: (() => Array<string>) | undefined): Promi
 	return last;
 }
 
+const unboundRuntime = () => {
+	// The message Pi's extension runtime throws from action methods before a session binds it.
+	throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
+};
+
 void test("with a bound runtime and the mirror tool active, agent tool calls become native tool calls", async () => {
-	const last = await promptWith(undefined);
+	const last = await promptWith({ workspace: tmpdir() });
 	assert.ok(last?.type === "done");
 	assert.equal(last.reason, "toolUse");
 });
 
 void test("without a session runtime, agent tool calls stay inline instead of failing the prompt", async () => {
-	const last = await promptWith(() => {
-		// The message Pi's extension runtime throws from action methods before a session binds it.
-		throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
-	});
+	const last = await promptWith({ activeTools: unboundRuntime, workspace: tmpdir() });
 	assert.ok(last?.type === "done");
 	assert.equal(last.reason, "stop");
 	assert.ok(!last.message.content.some((block) => block.type === "toolCall"));
+	const text = messageText(last.message);
+	assert.match(text, /⚙️ Executing \[grep for secrets\]/);
+	assert.match(text, /✓ grep for secrets: 3 matches\n/);
 });
 
 void test("any other error from getActiveTools still fails the prompt", async () => {
-	const last = await promptWith(() => {
-		throw new Error("This extension ctx is stale after session replacement or reload.");
+	const last = await promptWith({
+		activeTools: () => {
+			throw new Error("This extension ctx is stale after session replacement or reload.");
+		},
+		workspace: tmpdir(),
 	});
 	assert.ok(last?.type === "error");
 	assert.match(last.error.errorMessage ?? "", /ctx is stale/);
+});
+
+void test("before a session names the workspace, a prompt fails without opening an ACP session", async (t) => {
+	const gates = newGateDir(t);
+	// Any session/new would create the gate file and wait; the timeout ends the prompt should one be held.
+	const last = await promptWith({
+		activeTools: unboundRuntime,
+		streamOptions: { signal: AbortSignal.timeout(5000) },
+		env: { FAKE_HOLD_SESSION_N: "1", FAKE_GATE_DIR: gates },
+	});
+	assert.ok(last?.type === "error");
+	assert.match(last.error.errorMessage ?? "", /^fake was not started: Pi has not told the ACP provider which workspace/);
+	assert.ok(!existsSync(join(gates, "session-new-held")), "no session/new may reach the agent");
+});
+
+void test("an isolated request still runs before a session names the workspace", async () => {
+	const last = await promptWith({ activeTools: unboundRuntime, streamOptions: { cacheRetention: "none" } });
+	assert.ok(last?.type === "done");
+	assert.match(messageText(last.message), /^Hello world #\d+$/);
 });
