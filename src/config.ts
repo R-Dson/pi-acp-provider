@@ -21,7 +21,7 @@ import type { JsonObject } from "./acp.ts";
  * Which tools the agent works with:
  * - `off`: only its own tools (Pi's are not offered).
  * - `both`: its own tools plus Pi's tools, served over MCP.
- * - `pi`: only Pi's tools; needs `ownToolsOffMeta` that disables the agent's own, else acts as `both`.
+ * - `pi`: only Pi's tools; merges `ownToolsOffMeta` when set, exports `PI_ACP_PI_TOOLS_ONLY=1` to the agent, and rejects non-Pi tool permission requests.
  */
 export type PiToolsMode = "off" | "both" | "pi";
 /** How the agent reaches Pi's MCP server: every ACP agent supports stdio; some also HTTP. */
@@ -83,6 +83,8 @@ const DEFAULTS = {
 
 /** The MCP server name Pi's tools are served under. */
 export const PI_MCP_SERVER = "pi";
+/** Exported to the spawned ACP agent when `piTools` is `"pi"`, so agent-side hooks can deny built-in tools. */
+export const PI_TOOLS_ONLY_ENV = "PI_ACP_PI_TOOLS_ONLY";
 
 type AgentPreset = Partial<
 	Pick<AcpAgentConfig, "piTools" | "mcpTransport" | "systemPrompt" | "sessionMeta" | "ownToolsOffMeta" | "env">
@@ -258,14 +260,20 @@ const mergeMeta = (base: JsonObject | undefined, override: JsonObject | undefine
 
 function resolveAgent(id: string, agent: AcpAgentSettings): AcpAgentConfig {
 	const preset = presetFor(agent.command);
+	const piTools = agent.piTools ?? preset.piTools ?? BASELINE.piTools;
+	const env: Record<string, string> = {};
+	if (piTools === "pi") {
+		env[PI_TOOLS_ONLY_ENV] = "1";
+	}
+	Object.assign(env, preset.env, agent.env);
 	return {
 		id,
 		name: agent.name ?? id,
 		command: agent.command,
 		args: agent.args ?? [],
-		env: { ...preset.env, ...agent.env },
+		env,
 		authMethod: agent.authMethod,
-		piTools: agent.piTools ?? preset.piTools ?? BASELINE.piTools,
+		piTools,
 		mcpTransport: agent.mcpTransport ?? preset.mcpTransport ?? BASELINE.mcpTransport,
 		systemPrompt: agent.systemPrompt ?? preset.systemPrompt ?? BASELINE.systemPrompt,
 		sessionMeta: mergeMeta(preset.sessionMeta, agent.sessionMeta),

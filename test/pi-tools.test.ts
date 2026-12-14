@@ -551,6 +551,26 @@ void test("a Pi-named permission request from an isolated request is rejected wi
 	assert.deepEqual(asked, []);
 });
 
+void test("piTools: pi rejects non-Pi permission requests without asking the policy, while still approving Pi MCP tools", async () => {
+	const asked: Array<string> = [];
+	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Run shell command", FAKE_PERMISSION_NAME: "run_command" }, asked, {
+		piTools: "pi",
+		ownToolsOffMeta: undefined,
+	});
+	const blocked = await step(handle, [user("PERMISSION")]);
+	assert.match(textOf(blocked), /\[approved=deny\]/);
+	assert.deepEqual(asked, []);
+
+	const mcpAsked: Array<string> = [];
+	const mcpHandle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, mcpAsked, {
+		piTools: "pi",
+		ownToolsOffMeta: undefined,
+	});
+	const allowed = await askedEchoTurn(mcpHandle);
+	assert.match(allowed, /PERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
+	assert.deepEqual(mcpAsked, []);
+});
+
 void test("an unrecognized report of a Pi tool call that Pi mirrors does not block the call", async () => {
 	const handle = makeProvider([agent({ env: { FAKE_MCP_TITLE: "Run something" } })], { nativeTools: () => true });
 	const messages: Array<Message> = [user('MCPCALL:echo:{"text":"hi"}')];

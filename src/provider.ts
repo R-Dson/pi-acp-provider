@@ -217,6 +217,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		if (isPiToolPermission(agent, client, sessionId, params)) {
 			return { outcome: autoApprove(request) };
 		}
+		// When configured for Pi's tools only, fail closed on non-Pi permission requests (guards agents
+		// without `ownToolsOffMeta`, or any built-in tool that still asks for permission).
+		if (agent.piTools === "pi") {
+			return { outcome: autoReject(request) };
+		}
 		const outcome = await policy(request, { agent, signal });
 		return { outcome: signal?.aborted ? { outcome: "cancelled" } : outcome };
 	};

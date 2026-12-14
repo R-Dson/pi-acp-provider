@@ -107,7 +107,7 @@ Per-agent keys:
 | `name` | no | Display name in the model picker and messages. Default: the key. |
 | `env` | no | Extra environment variables for the agent process. |
 | `authMethod` | no | ACP `authenticate` method id to use when the agent reports `auth_required` (see Auth below). |
-| `piTools` | no | `both` (Pi's tools next to the agent's own), `pi` (Pi's tools only; needs `ownToolsOffMeta`), or `off`. |
+| `piTools` | no | `both` (Pi's tools next to the agent's own), `pi` (Pi's tools only: merges `ownToolsOffMeta` when set, exports `PI_ACP_PI_TOOLS_ONLY=1` to the agent env, and rejects non-Pi tool permission requests), or `off`. |
 | `mcpTransport` | no | `stdio` or `http` for Pi's MCP server. `http` falls back to stdio when the agent does not advertise it. |
 | `systemPrompt` | no | `prompt` (in front of the first prompt), `session` (ACP `systemPrompt` on `session/new`; falls back to `prompt`), or `off`. |
 | `sessionMeta` | no | Extra `_meta` for `session/new`, merged over the preset. |

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { JsonObject } from "../src/acp.ts";
-import { deepMerge, parseSettings, presetFor, resolveConfig } from "../src/config.ts";
+import { PI_TOOLS_ONLY_ENV, deepMerge, parseSettings, presetFor, resolveConfig } from "../src/config.ts";
 
 void test("defaults apply when nothing is configured", () => {
 	assert.deepEqual(resolveConfig({ settings: {}, env: {} }), {
@@ -103,4 +103,22 @@ void test("presetFor ignores Object.prototype property names and deepMerge ignor
 	const merged = deepMerge({ safe: { base: 1 } }, malicious);
 	assert.deepEqual(merged, { safe: { base: 1, nested: 2 } });
 	assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+void test("piTools: pi sets PI_ACP_PI_TOOLS_ONLY=1 unless overridden; both and off leave it unset", () => {
+	const [piOnly, overridden, both, off] = resolveConfig({
+		settings: parseSettings({
+			agents: {
+				piOnly: { command: "agy", args: ["acp"], piTools: "pi" },
+				overridden: { command: "agy", args: ["acp"], piTools: "pi", env: { [PI_TOOLS_ONLY_ENV]: "0" } },
+				both: { command: "agy", args: ["acp"], piTools: "both" },
+				off: { command: "agy", args: ["acp"], piTools: "off" },
+			},
+		}),
+		env: {},
+	}).agents;
+	assert.equal(piOnly?.env[PI_TOOLS_ONLY_ENV], "1");
+	assert.equal(overridden?.env[PI_TOOLS_ONLY_ENV], "0");
+	assert.equal(both?.env[PI_TOOLS_ONLY_ENV], undefined);
+	assert.equal(off?.env[PI_TOOLS_ONLY_ENV], undefined);
 });
