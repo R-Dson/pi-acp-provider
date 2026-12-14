@@ -253,7 +253,10 @@ for (const [label, options] of [
 			env: { FAKE_HOLD_SESSION_N: "1", FAKE_GATE_DIR: gates },
 		});
 		assert.ok(last?.type === "error");
-		assert.match(last.error.errorMessage ?? "", /^fake was not started: Pi has not told the ACP provider which workspace/);
+		const errorMessage = last.error.errorMessage ?? "";
+		assert.match(errorMessage, /^fake was not started: Pi has not told the ACP provider which workspace/);
+		// WHY: Pi retries a failed summary whose error reads as transient, and a directory name can read so.
+		assert.ok(!errorMessage.includes(process.cwd()), "the refusal names no directory");
 		assert.ok(!existsSync(join(gates, "session-new-held")), "no session/new may reach the agent");
 	});
 }

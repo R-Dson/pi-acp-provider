@@ -336,10 +336,12 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		}
 		// WHY: ahead of the isolated branch too: a summary opens its session in the same `cwd`, and an agent without
 		// `ownToolsOffMeta` keeps its built-in tools there (see `isolatedSetup`).
+		// WARN: the text names no directory: Pi retries a failed summary whose error reads as transient (`timeout`,
+		// `500`, ...), and a process directory can contain such a word.
 		if (!workspaceKnown) {
 			writer.fail(
 				"error",
-				`${agent.name} was not started: Pi has not told the ACP provider which workspace this session uses, and it will not run the agent in the process directory (${cwd}). See https://github.com/R-Dson/pi-acp-provider/issues/8.`,
+				`${agent.name} was not started: Pi has not told the ACP provider which workspace this session uses, and it will not run the agent in the host process's directory. See https://github.com/R-Dson/pi-acp-provider/issues/8.`,
 			);
 			return;
 		}
