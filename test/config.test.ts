@@ -25,8 +25,8 @@ void test("agents resolve with defaults for optional fields", () => {
 	});
 	const baseline = { piTools: "both", mcpTransport: "stdio", systemPrompt: "prompt", sessionMeta: undefined, ownToolsOffMeta: undefined };
 	assert.deepEqual(config.agents, [
-		{ id: "copilot", name: "copilot", command: "copilot", args: ["--acp"], env: {}, authMethod: undefined, ...baseline },
-		{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: { DEBUG: "0" }, authMethod: "oauth-personal", ...baseline },
+		{ id: "copilot", name: "copilot", command: "copilot", args: ["--acp"], env: { [PI_TOOLS_ONLY_ENV]: "0" }, authMethod: undefined, ...baseline },
+		{ id: "gemini", name: "Gemini", command: "gemini", args: [], env: { [PI_TOOLS_ONLY_ENV]: "0", DEBUG: "0" }, authMethod: "oauth-personal", ...baseline },
 	]);
 });
 
@@ -80,13 +80,15 @@ void test("claude and codex presets apply by command name, and settings override
 	assert.equal(claude?.mcpTransport, "http");
 	assert.equal(claude?.systemPrompt, "session");
 	assert.deepEqual(claude?.ownToolsOffMeta, { claudeCode: { options: { tools: [], strictMcpConfig: true } } });
+	assert.equal(claude?.env[PI_TOOLS_ONLY_ENV], "1");
 	assert.equal(claude?.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
 	assert.equal(claude?.env.DISABLE_AUTO_COMPACT, "1");
 	assert.equal(codex?.piTools, "both");
 	assert.equal(codex?.mcpTransport, "http");
 	assert.equal(codex?.systemPrompt, "session");
+	assert.equal(codex?.env[PI_TOOLS_ONLY_ENV], "0");
 	assert.equal(custom?.piTools, "both");
-	assert.deepEqual(custom?.env, { ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", EXTRA: "1" });
+	assert.deepEqual(custom?.env, { [PI_TOOLS_ONLY_ENV]: "0", ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1", EXTRA: "1" });
 	assert.deepEqual(custom?.sessionMeta, { claudeCode: { options: { allowedTools: ["mcp__pi"], model: "opus" } } });
 });
 
@@ -105,20 +107,22 @@ void test("presetFor ignores Object.prototype property names and deepMerge ignor
 	assert.equal(({} as Record<string, unknown>).polluted, undefined);
 });
 
-void test("piTools: pi sets PI_ACP_PI_TOOLS_ONLY=1 unless overridden; both and off leave it unset", () => {
-	const [piOnly, overridden, both, off] = resolveConfig({
+void test("PI_ACP_PI_TOOLS_ONLY is 1 with piTools: pi and 0 otherwise, and the agent's env overrides it", () => {
+	const [piOnly, both, off, optedOut, forced] = resolveConfig({
 		settings: parseSettings({
 			agents: {
 				piOnly: { command: "agy", args: ["acp"], piTools: "pi" },
-				overridden: { command: "agy", args: ["acp"], piTools: "pi", env: { [PI_TOOLS_ONLY_ENV]: "0" } },
 				both: { command: "agy", args: ["acp"], piTools: "both" },
 				off: { command: "agy", args: ["acp"], piTools: "off" },
+				optedOut: { command: "agy", args: ["acp"], piTools: "pi", env: { [PI_TOOLS_ONLY_ENV]: "0" } },
+				forced: { command: "agy", args: ["acp"], piTools: "both", env: { [PI_TOOLS_ONLY_ENV]: "1" } },
 			},
 		}),
 		env: {},
 	}).agents;
 	assert.equal(piOnly?.env[PI_TOOLS_ONLY_ENV], "1");
-	assert.equal(overridden?.env[PI_TOOLS_ONLY_ENV], "0");
-	assert.equal(both?.env[PI_TOOLS_ONLY_ENV], undefined);
-	assert.equal(off?.env[PI_TOOLS_ONLY_ENV], undefined);
+	assert.equal(both?.env[PI_TOOLS_ONLY_ENV], "0");
+	assert.equal(off?.env[PI_TOOLS_ONLY_ENV], "0");
+	assert.equal(optedOut?.env[PI_TOOLS_ONLY_ENV], "0");
+	assert.equal(forced?.env[PI_TOOLS_ONLY_ENV], "1");
 });
