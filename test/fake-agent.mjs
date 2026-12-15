@@ -66,6 +66,8 @@
  *                   is called with methodId "fake-login"
  *   - "ECHO"        replies "ECHO[<session id>]<<<full prompt text>>>" and ends the turn
  *   - "SESSIONINFO" replies with JSON of the session's session/new params
+ *   - "ENV:<name>"  adds " [env <name>=<value>]" to the reply for each such marker in the prompt, with
+ *                   the variable's value in the agent's process, or "unset"
  *   - "MCPCALL:<tool>:<json args>"  reports a tool call titled "mcp__pi__<tool>",
  *                   calls <tool> on the session's MCP server (stdio or http),
  *                   then replies "RESULT<<<text>>>" (plus "STEERED<<<text>>>"
@@ -687,6 +689,10 @@ async function handlePrompt(message) {
 		}
 	}
 
+	const envNotes = [...new Set(text.match(/\bENV:\w+/g) ?? [])]
+		.map((marker) => ` [env ${marker.slice(4)}=${process.env[marker.slice(4)] ?? "unset"}]`)
+		.join("");
+
 	const pem = {
 		pem: 'cat > .env <<EOF\nPRIVATE_KEY="-----BEGIN KEY-----\nMIIEpemline1\npemline2end\n-----END KEY-----"\nEOF',
 		cookie: 'PRIVATE_KEY="fixture-first\nfixture-cookie-body\nCookie: fixture-demo"',
@@ -737,7 +743,7 @@ async function handlePrompt(message) {
 		{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } },
 		{
 			sessionUpdate: "agent_message_chunk",
-			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${MODELS ? ` [model=${settingsOf(sessionId).model} thought=${settingsOf(sessionId).thought}]` : ""}` },
+			content: { type: "text", text: `world #${promptCounter}${approved !== null ? ` [approved=${approved}]` : ""}${envNotes}${MODELS ? ` [model=${settingsOf(sessionId).model} thought=${settingsOf(sessionId).thought}]` : ""}` },
 		},
 	];
 	if (text.includes("ONESHOT")) {

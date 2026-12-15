@@ -219,8 +219,8 @@ finished. Every structured tool name on the request and on the call's reports
 must name the same tool that Pi serves, such as `mcp__pi__read`. The
 structured names are the ACP `name` field and Claude Code's
 `_meta.claudeCode.toolName`. The provider never uses titles for this decision.
-Every other request goes to the normal policy, see
-[Permissions](#permissions).
+Every other request goes to the normal policy, or is rejected with
+`piTools: "pi"`, see [Permissions](#permissions).
 
 ### Tool schemas
 
@@ -362,6 +362,21 @@ and the tool call. In print and JSON mode, where Pi cannot open a dialog, the
 request is denied. A request for a Pi tool skips the dialog, because Pi asks
 you itself when it runs the tool, see [Pi's tools](#pis-tools).
 
+With `piTools: "pi"`, the provider rejects every permission request that is
+not a verified call of a Pi tool, whatever `autoApproveTools` says. It answers
+`reject_once`, or `reject_always` when the request offers no `reject_once`.
+That covers an agent without `ownToolsOffMeta`, whose own tools are still
+switched on, and any built-in tool that still asks. A request for a Pi tool
+that the provider cannot verify is rejected as well, so an agent that asks
+before it reports the tool call cannot use a Pi tool that prompts.
+
+The rejection only reaches a tool that asks. A built-in tool the agent runs
+without asking, such as a read-only file tool, is not stopped. For those, the
+provider sets `PI_ACP_PI_TOOLS_ONLY=1` in the agent's environment, and `0` in
+the other modes. A setting under the agent's `env` overrides the value. A hook
+in the agent's own config can read it and deny its built-in tools when it is
+`1`, so the same hook leaves the agent's standalone sessions alone.
+
 An aborted turn answers every open permission request with `cancelled`.
 Summary requests never get a permission, see [Summaries](#summaries).
 
@@ -466,8 +481,15 @@ Where a section has more detail, the item links to it.
   see [Summaries](#summaries).
 - **Two prompts for one Pi tool.** With `autoApproveTools: false`, an agent
   that asks permission for a Pi tool without a structured tool name, or before
-  it reports the tool call, gets a second prompt on top of Pi's own approval,
-  see [Permissions](#permissions).
+  it reports the tool call, gets a second prompt on top of Pi's own approval.
+  With `piTools: "pi"`, that request is rejected instead, see
+  [Permissions](#permissions).
+- **Pi-only mode does not stop a tool that does not ask.** With
+  `piTools: "pi"` and no `ownToolsOffMeta`, the provider rejects every
+  permission request that is not a verified call of a Pi tool, but a built-in
+  tool the agent runs without asking still runs. A hook in the agent's own
+  config can read `PI_ACP_PI_TOOLS_ONLY` and deny those, see
+  [Permissions](#permissions).
 - **Unknown names for Pi's tools.** To decide how to show a call, the provider
   recognizes a call to Pi's tools by its tool name or its title, matched by
   pattern. Claude Code, Codex, Antigravity, and Mistral Vibe were checked. An

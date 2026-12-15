@@ -54,11 +54,19 @@ you add an agent, Pi shows a warning at startup and the provider has no models.
 | `name` | the key | Name shown in the model picker and in messages. |
 | `env` | none | Extra environment variables for the agent process. |
 | `authMethod` | none | Method id for the ACP `authenticate` call, used when the agent requires sign-in. |
-| `piTools` | `both` | Which tools the agent gets. `both` gives it its own tools and Pi's tools. `off` gives it only its own tools. `pi` gives it only Pi's tools and needs `ownToolsOffMeta`. Without `ownToolsOffMeta`, `pi` acts as `both`. |
+| `piTools` | `both` | Which tools the agent gets. `both` gives it its own tools and Pi's tools. `off` gives it only its own tools. `pi` gives it only Pi's tools, as far as the provider can reach. See the note under this table. |
 | `mcpTransport` | `stdio` | How the agent reaches Pi's tools, over `stdio` or `http`. `http` falls back to `stdio` for an agent that does not support it. |
 | `systemPrompt` | `prompt` | `prompt` puts Pi's system prompt in front of the first prompt of a session. `session` sends it when the session starts, for an agent that supports that, and falls back to `prompt` otherwise. `off` sends nothing. |
 | `sessionMeta` | none | Extra `_meta` to send with `session/new`, for options specific to the agent. |
 | `ownToolsOffMeta` | none | The `_meta` that turns the agent's own tools off. |
+
+With `piTools` set to `pi`, the agent's own tools are switched off with
+`ownToolsOffMeta` when it has one, and the provider rejects every other
+permission request. A built-in tool that the agent runs without asking is not
+stopped. For those, the provider sets `PI_ACP_PI_TOOLS_ONLY=1` in the agent's
+environment, and `0` in the other modes, so that a hook in the agent's own
+config can deny them. [Permissions](docs/how-it-works.md#permissions) has the
+details.
 
 ### Global options
 
@@ -120,6 +128,10 @@ These are the ones you are most likely to run into:
   you change which tools Pi has, for example by adding an extension.
 - With `autoApproveTools: false`, you can be asked twice about one call to a
   Pi tool.
+- With `piTools: "pi"` and no `ownToolsOffMeta`, the agent's built-in tools
+  stay on. The provider rejects the ones that ask for permission. A tool that
+  runs without asking is not stopped, unless a hook in the agent's own config
+  reads `PI_ACP_PI_TOOLS_ONLY` and denies it.
 
 [How it works](docs/how-it-works.md#known-limitations) has the full list with
 the reasons.

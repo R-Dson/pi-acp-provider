@@ -11,6 +11,7 @@ import { Type } from "typebox";
 import { piToolRef } from "../src/provider.ts";
 import type { AcpProviderHandle, AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
+import { PI_TOOLS_ONLY_ENV, parseSettings, resolveConfig } from "../src/config.ts";
 import { toToolResult } from "../src/native-tools.ts";
 import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
 import { LiveTurn, createTurnStore } from "../src/live-turn.ts";
@@ -549,6 +550,53 @@ void test("a Pi-named permission request from an isolated request is rejected wi
 	const message = await step(handle, [user("PERMISSION summarize")], undefined, { cacheRetention: "none" });
 	assert.match(textOf(message), /\[approved=deny\]/);
 	assert.deepEqual(asked, []);
+});
+
+void test("piTools: pi rejects non-Pi permission requests without asking the policy, while still approving Pi MCP tools", async () => {
+	const asked: Array<string> = [];
+	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Run shell command", FAKE_PERMISSION_NAME: "run_command" }, asked, { piTools: "pi" });
+	const blocked = await step(handle, [user("PERMISSION")]);
+	assert.match(textOf(blocked), /\[approved=deny\]/);
+	assert.deepEqual(asked, []);
+
+	const mcpAsked: Array<string> = [];
+	const mcpHandle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, mcpAsked, { piTools: "pi" });
+	const allowed = await askedEchoTurn(mcpHandle);
+	assert.match(allowed, /PERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
+	assert.deepEqual(mcpAsked, []);
+});
+
+void test("piTools: pi also rejects a Pi-named permission request it cannot verify, without asking the policy", async () => {
+	const asked: Array<string> = [];
+	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Read pi/notes.md", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, { piTools: "pi" });
+	const message = await step(handle, [user("PERMISSION")]);
+	assert.match(textOf(message), /\[approved=deny\]/);
+	assert.deepEqual(asked, []);
+});
+
+void test("the agent process gets the tools-only marker the provider set, whatever Pi's own environment holds", async (t) => {
+	const previous = process.env[PI_TOOLS_ONLY_ENV];
+	process.env[PI_TOOLS_ONLY_ENV] = "1";
+	t.after(() => {
+		if (previous === undefined) {
+			delete process.env[PI_TOOLS_ONLY_ENV];
+		} else {
+			process.env[PI_TOOLS_ONLY_ENV] = previous;
+		}
+	});
+	const cases = [
+		[{ command: "agy", piTools: "pi" }, "1"],
+		[{ command: "agy", piTools: "pi", env: { [PI_TOOLS_ONLY_ENV]: "0" } }, "0"],
+		[{ command: "agy", piTools: "both" }, "0"],
+		[{ command: "agy", piTools: "off" }, "0"],
+	] as const;
+	for (const [settings, expected] of cases) {
+		const [config] = resolveConfig({ settings: parseSettings({ agents: { a: settings } }), env: {} }).agents;
+		assert.ok(config);
+		const handle = makeProvider([agent({ piTools: config.piTools, env: config.env })]);
+		const reply = textOf(await step(handle, [user(`ENV:${PI_TOOLS_ONLY_ENV}`)]));
+		assert.match(reply, new RegExp(`Hello world #0 \\[env ${PI_TOOLS_ONLY_ENV}=${expected}\\]$`));
+	}
 });
 
 void test("an unrecognized report of a Pi tool call that Pi mirrors does not block the call", async () => {
