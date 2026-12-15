@@ -554,22 +554,24 @@ void test("a Pi-named permission request from an isolated request is rejected wi
 
 void test("piTools: pi rejects non-Pi permission requests without asking the policy, while still approving Pi MCP tools", async () => {
 	const asked: Array<string> = [];
-	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Run shell command", FAKE_PERMISSION_NAME: "run_command" }, asked, {
-		piTools: "pi",
-		ownToolsOffMeta: undefined,
-	});
+	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Run shell command", FAKE_PERMISSION_NAME: "run_command" }, asked, { piTools: "pi" });
 	const blocked = await step(handle, [user("PERMISSION")]);
 	assert.match(textOf(blocked), /\[approved=deny\]/);
 	assert.deepEqual(asked, []);
 
 	const mcpAsked: Array<string> = [];
-	const mcpHandle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, mcpAsked, {
-		piTools: "pi",
-		ownToolsOffMeta: undefined,
-	});
+	const mcpHandle = recordingProvider({ FAKE_PERMISSION_NAME: "mcp__pi__echo" }, mcpAsked, { piTools: "pi" });
 	const allowed = await askedEchoTurn(mcpHandle);
 	assert.match(allowed, /PERM<<<allow>>> TOOLS<<<echo>>> RESULT<<<echoed hi>>>/);
 	assert.deepEqual(mcpAsked, []);
+});
+
+void test("piTools: pi also rejects a Pi-named permission request it cannot verify, without asking the policy", async () => {
+	const asked: Array<string> = [];
+	const handle = recordingProvider({ FAKE_PERMISSION_TITLE: "Read pi/notes.md", FAKE_PERMISSION_NAME: "mcp__pi__echo" }, asked, { piTools: "pi" });
+	const message = await step(handle, [user("PERMISSION")]);
+	assert.match(textOf(message), /\[approved=deny\]/);
+	assert.deepEqual(asked, []);
 });
 
 void test("the agent process gets the tools-only marker the provider set, whatever Pi's own environment holds", async (t) => {

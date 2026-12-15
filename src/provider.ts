@@ -217,8 +217,10 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		if (isPiToolPermission(agent, client, sessionId, params)) {
 			return { outcome: autoApprove(request) };
 		}
-		// When configured for Pi's tools only, fail closed on non-Pi permission requests (guards agents
-		// without `ownToolsOffMeta`, or any built-in tool that still asks for permission).
+		// WHY: with `piTools: "pi"` nothing but a verified call of a Pi tool is granted (fail closed). That
+		// covers agents without `ownToolsOffMeta` and a built-in tool that still asks. A request that looks
+		// like a Pi tool but fails the check above is rejected here as well, since the provider cannot tell
+		// it from the agent's own tool.
 		if (agent.piTools === "pi") {
 			return { outcome: autoReject(request) };
 		}
