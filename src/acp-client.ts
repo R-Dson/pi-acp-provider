@@ -115,6 +115,8 @@ interface SessionSlot {
 	id: string | undefined;
 	/** `setup.key` the current session was created with; "" for a bare session. */
 	key: string;
+	/** The directory the current session was opened in; undefined without one. */
+	cwd: string | undefined;
 	/** Whether the current session has received a prompt (and so has history). */
 	used: boolean;
 	/** Whether the next session opened replaces one whose cancelled prompt never answered. */
@@ -150,6 +152,11 @@ export interface EnsureSessionOptions {
 	setup?: SessionSetup | undefined;
 	/** Which conversation's session: each has its own, so their prompts can run at once (default ""). */
 	conversation?: string | undefined;
+	/**
+	 * The directory the conversation's session works in (default: this client's `cwd`). A current session
+	 * asked for in another directory is replaced, whatever its history.
+	 */
+	cwd?: string | undefined;
 }
 
 export interface SessionSetup {
@@ -332,7 +339,7 @@ export class AcpClient {
 
 	/** Returns the conversation's current ACP session, creating one (and the process) on demand. */
 	async ensureSession(options: EnsureSessionOptions = {}): Promise<string> {
-		const { signal, authenticate = true, setup, conversation = "" } = options;
+		const { signal, authenticate = true, setup, conversation = "", cwd = this.cwd } = options;
 		let recovery = this.recoveries.get(conversation);
 		if (!recovery) {
 			const started: Promise<void> = this.recoverDrain(conversation).finally(() => {
@@ -350,9 +357,14 @@ export class AcpClient {
 		}
 		let slot = conn.slots.get(conversation);
 		if (!slot) {
-			conn.slots.set(conversation, (slot = { session: null, id: undefined, key: "", used: false, replacing: false, replacement: null }));
+			conn.slots.set(conversation, (slot = { session: null, id: undefined, key: "", cwd: undefined, used: false, replacing: false, replacement: null }));
 		}
 		const key = setup?.key ?? "";
+		// WHY: a session works in the directory it was opened in, so one kept for a conversation that now
+		// names another would do its work there; it is replaced whatever its history.
+		if (slot.session && slot.cwd !== cwd) {
+			this.dropSession(conn, slot);
+		}
 		if (slot.session && setup && slot.key !== key && !slot.used) {
 			this.dropSession(conn, slot);
 		}
@@ -360,8 +372,9 @@ export class AcpClient {
 		if (!session) {
 			const owner = slot;
 			owner.key = key;
+			owner.cwd = cwd;
 			const params = setup?.params(info) ?? {};
-			const created: Promise<string> = this.newSession(conn, authenticate, params, key).then(
+			const created: Promise<string> = this.newSession(conn, authenticate, params, key, cwd).then(
 				(sessionId) => {
 					if (owner.replacement === created) {
 						owner.replacement = null;
@@ -447,6 +460,7 @@ export class AcpClient {
 		slot.session = null;
 		slot.id = undefined;
 		slot.used = false;
+		slot.cwd = undefined;
 		void session?.then(
 			(sessionId) => this.endSession(conn, sessionId),
 			() => {},
@@ -679,11 +693,11 @@ export class AcpClient {
 		}
 	}
 
-	/** `session/new`, authenticating once with the configured method if the agent asks. */
-	private async newSession(conn: Connection, authenticate: boolean, extra: JsonObject, setupKey: string): Promise<string> {
+	/** `session/new` in `cwd`, authenticating once with the configured method if the agent asks. */
+	private async newSession(conn: Connection, authenticate: boolean, extra: JsonObject, setupKey: string, cwd: string): Promise<string> {
 		const create = async () => {
 			const { sessionId, config } = parseNewSessionResult(
-				await this.request("session/new", { cwd: this.cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
+				await this.request("session/new", { cwd, mcpServers: [], ...extra }, this.options.handshakeTimeoutMs),
 			);
 			conn.sessions.set(sessionId, { [sessionInstanceBrand]: true, config, initialModel: config.model?.currentValue, setupKey });
 			return sessionId;

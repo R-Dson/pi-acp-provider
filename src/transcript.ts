@@ -5,9 +5,15 @@
  * the agent has not seen: the queued user messages, and, for a session that
  * missed part of Pi's history (a resumed or forked Pi session, a switch from
  * another model, a rewritten branch), a plain-text transcript of that part.
+ *
+ * The session's working directory is read here too: Pi names it in the
+ * `cwd` section of its system prompt (`sessionWorkspace`).
  */
 
 import { createHash } from "node:crypto";
+import { statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai";
 import type { Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
 /** An ACP prompt `ContentBlock`. */
@@ -20,6 +26,30 @@ const MAX_TOOL_TEXT_CHARS = 2000;
 /** Messages that are conversation, not prompt or tool declarations. */
 export function conversation(messages: ReadonlyArray<Message>): Array<Message> {
 	return messages.filter((message) => message.role !== "system");
+}
+
+function isDirectory(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The working directory Pi names for the session, read from the `cwd` section of its system prompt; none
+ * when the prompt names no usable one.
+ * WHY: a host that shares one provider across its sessions (PI WEB) never runs `session_start`, and a request
+ * itself carries no directory. Pi writes the session's directory into that section of every structured
+ * system prompt. The section is read by name and in the exact shape Pi renders, so `<cwd>` text elsewhere
+ * in the prompt cannot send the agent to another directory.
+ * WARN: a forced system prompt has no sections, and a summary request carries a prompt of its own.
+ */
+export function sessionWorkspace(messages: ReadonlyArray<Message>): string | undefined {
+	const section = getCurrentSystemMessage(messages)?.sections?.cwd;
+	const path = section ? /^<cwd>\n([^\n]+)\n<\/cwd>$/u.exec(section)?.[1] : undefined;
+	// WHY: the agent would report a directory that is not there as a failure of its own.
+	return path !== undefined && isAbsolute(path) && isDirectory(path) ? path : undefined;
 }
 
 /** `JSON.stringify` for values it cannot handle: BigInt, and shared or cyclic references, each cycle cut at `seen`. */

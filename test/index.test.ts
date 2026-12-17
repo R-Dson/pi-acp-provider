@@ -4,10 +4,10 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import type { AssistantMessageEvent, Provider, StreamOptions } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, Message, Provider, StreamOptions } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import acpExtension from "../src/index.ts";
-import { collect, fakePath, messageText, newGateDir, storedModel, until } from "./helpers.ts";
+import { collect, cwdSection, fakePath, messageText, newGateDir, piSystemMessage, reportedCwd, storedModel, until } from "./helpers.ts";
 
 type EventHandler = (event: unknown, ctx: unknown) => void;
 interface FakeCommand {
@@ -184,10 +184,14 @@ interface PromptSetup {
 	workspace?: string;
 	streamOptions?: StreamOptions;
 	env?: Record<string, string>;
+	/** The working directory Pi's system prompt names; without it the request carries no system prompt. */
+	promptCwd?: string;
+	/** The text of the user message, "hello" when omitted. */
+	text?: string;
 }
 
 /** The last event of one prompt to the fake agent through the extension's provider. */
-async function promptWith({ activeTools, workspace, streamOptions = {}, env = {} }: PromptSetup = {}): Promise<AssistantMessageEvent | undefined> {
+async function promptWith({ activeTools, workspace, streamOptions = {}, env = {}, promptCwd, text = "hello" }: PromptSetup = {}): Promise<AssistantMessageEvent | undefined> {
 	let last: AssistantMessageEvent | undefined;
 	await withSettings({ acp: { agents: { fake: { command: process.execPath, args: [fakePath], env } } } }, async () => {
 		const { pi, providers, handlers } = makeFakePi(activeTools);
@@ -198,7 +202,12 @@ async function promptWith({ activeTools, workspace, streamOptions = {}, env = {}
 		const provider = providers[0] as Provider;
 		const model = provider.getModels()[0];
 		assert.ok(model);
-		const context = normalizeContext({ messages: [{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }] });
+		const messages: Array<Message> = [];
+		if (promptCwd !== undefined) {
+			messages.push(piSystemMessage({ cwd: cwdSection(promptCwd) }));
+		}
+		messages.push({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+		const context = normalizeContext({ messages });
 		try {
 			last = (await collect(provider.streamSimple(model, context, streamOptions))).at(-1);
 		} finally {
@@ -265,4 +274,10 @@ void test("once a session names the workspace, an isolated request runs", async 
 	const last = await promptWith({ activeTools: unboundRuntime, workspace: tmpdir(), streamOptions: { cacheRetention: "none" } });
 	assert.ok(last?.type === "done");
 	assert.match(messageText(last.message), /^Hello world #\d+$/);
+});
+
+void test("without a session start, a prompt runs in the workspace its system prompt names", async () => {
+	const last = await promptWith({ activeTools: unboundRuntime, promptCwd: tmpdir(), text: "SESSIONINFO" });
+	assert.ok(last?.type === "done");
+	assert.equal(reportedCwd(messageText(last.message)), tmpdir());
 });
