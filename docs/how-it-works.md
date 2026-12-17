@@ -485,7 +485,9 @@ Where a section has more detail, the item links to it.
   takes each session's workspace from Pi's system prompt, see
   [Agent processes](#agent-processes). Four things stay limited there, and no
   setting turns the refusal off. With a forced system prompt, the workspace
-  is unknown and the turn is refused. Every summary is refused too, see
+  is unknown and the turn is refused. Pi Web titles a session with such a
+  request, so a session there is titled with the first words of its first
+  message. Every summary is refused too, see
   [Summaries](#summaries). The provider has no way to ask you anything, so a
   permission prompt is rejected unless `autoApproveTools` is on, see
   [Permissions](#permissions). Agent tool calls show as text rather than as

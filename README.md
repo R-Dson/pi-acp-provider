@@ -123,9 +123,10 @@ These are the ones you are most likely to run into:
   session uses, so the provider takes it from the working directory in Pi's
   system prompt. A request without it is refused: a turn under a forced
   system prompt, which names none, and every summary
-  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)). Tool calls
-  show as text, and a permission prompt is rejected unless
-  `autoApproveTools` is on.
+  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)). Pi Web titles
+  a session with such a request, so a session there is titled with the first
+  words of its first message. Tool calls show as text, and a permission
+  prompt is rejected unless `autoApproveTools` is on.
 - When an agent has missed part of the conversation, it receives that part as
   plain text. Thinking, images, and full tool outputs are left out or cut.
 - Claude Code and Codex are not told when Pi's tools change. Run `/new` after
