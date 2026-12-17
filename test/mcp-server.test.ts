@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import type { JsonObject } from "../src/acp.ts";
 import { PiMcpServer, flattenRootCombinators, toMcpTool } from "../src/mcp-server.ts";
 import type { McpCall, PiMcpServerOptions } from "../src/mcp-server.ts";
@@ -510,6 +511,31 @@ void test("disposing a pending start rejects it and leaves no listener or socket
 		} else {
 			process.env.TMPDIR = saved;
 		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+const hostWithServer = fileURLToPath(new URL("./host-with-mcp-server.ts", import.meta.url));
+
+void test("a host that has started the server and nothing else to do exits without disposing it", async () => {
+	// WHY: the host never disposes the server, so the socket transport's directory is left where this test removes it.
+	const dir = mkdtempSync(join(tmpdir(), "pi-acp-host-"));
+	const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", hostWithServer], {
+		env: { ...process.env, TMPDIR: dir },
+		stdio: ["ignore", "ignore", "pipe"],
+	});
+	let stderr = "";
+	child.stderr.on("data", (chunk) => (stderr += chunk));
+	const watchdog = setTimeout(() => child.kill(), 10_000);
+	try {
+		const [code, signal] = (await once(child, "exit")) as [number | null, NodeJS.Signals | null];
+		assert.equal(signal, null, `the host was killed by the 10s watchdog, so a transport still kept it alive; stderr: ${stderr}`);
+		assert.equal(code, 0, `the host failed to start the server, or was killed by the 10s watchdog where a kill reports a code; stderr: ${stderr}`);
+		// WHY: a start that opened nothing would exit too, and prove nothing. Windows uses a named pipe, which leaves no directory.
+		const started = process.platform === "win32" || readdirSync(dir).some((name) => name.startsWith("pi-acp-mcp-"));
+		assert.ok(started, "the host started the socket transport");
+	} finally {
+		clearTimeout(watchdog);
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
