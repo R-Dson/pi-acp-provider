@@ -65,6 +65,16 @@ discovery at startup. Otherwise it is the first prompt sent to the agent. One
 process serves every Pi session that uses the agent, and it stays alive
 between prompts.
 
+Each ACP session works in the directory of its Pi session. A host that runs
+`session_start` names it in `ctx.cwd`. Pi Web does not run `session_start`
+for the provider it shares between its sessions, so there the provider reads
+the directory from the `cwd` section of the system prompt Pi sends with each
+request. Pi builds that section from the session's working directory, on
+every request and whatever the prompt says otherwise. The provider accepts it
+only in the shape Pi renders it and only as an absolute path to an existing
+directory. A request with no usable section is refused, see
+[Known limitations](#known-limitations).
+
 A new Pi session, after `/new`, `/resume`, or `/fork`, gets new ACP sessions.
 When the Pi session shuts down, on `/new`, `/resume`, a reload, or quit, the
 provider kills the agent processes. Each process runs in its own process
@@ -158,6 +168,8 @@ transcript, in these cases:
   running, see [Pi's tools](#pis-tools).
 - You aborted a prompt and the agent took more than 5 seconds to confirm it,
   see [Abort](#abort).
+- The Pi session's working directory changed, when the provider reads it from
+  the system prompt.
 
 Pi sessions that stream at the same time in one Pi process, for example a side
 conversation started by an extension, get separate ACP sessions on the same
@@ -420,6 +432,12 @@ Pi compacts a long conversation and writes summaries for branches. It marks
 both requests with `cacheRetention: "none"`. The provider runs each of them in
 a separate, throwaway agent process, so the live session is not touched.
 
+A summary request carries a system prompt of its own, with no working
+directory, and Pi does not pass the session's id with it. So a summary runs
+in the workspace of its Pi session only on a host that runs `session_start`.
+Elsewhere every summary is refused. Pi reports the failure and, for an
+automatic compaction, sends the turn without a summary.
+
 A summary request gets no Pi tools. When the agent has an `ownToolsOffMeta`
 setting, the provider sends it too, merged over `sessionMeta`, whatever
 `piTools` says, so the summary cannot run the agent's own tools either. An
@@ -459,11 +477,22 @@ fails without being sent.
 
 Where a section has more detail, the item links to it.
 
-- **Pi Web.** Every turn fails there. The provider refuses to start an agent
-  until Pi tells it which workspace the session uses, and Pi Web never does
-  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)). The `pi` CLI
-  does so in interactive, print, and RPC mode. No setting turns the check
-  off.
+- **Pi Web.** Pi Web loads the extension once for all its sessions and never
+  runs `session_start` for that provider. The `pi` CLI runs it in
+  interactive, print, and RPC mode. Pi Web also cannot tell the provider
+  which workspace a request comes from
+  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)), so the provider
+  takes each session's workspace from Pi's system prompt, see
+  [Agent processes](#agent-processes). Four things stay limited there, and no
+  setting turns the refusal off. With a forced system prompt, the workspace
+  is unknown and the turn is refused. Every summary is refused too, see
+  [Summaries](#summaries). The provider has no way to ask you anything, so a
+  permission prompt is rejected unless `autoApproveTools` is on, see
+  [Permissions](#permissions). Agent tool calls show as text rather than as
+  tool rows, see [How tool calls are shown](#how-tool-calls-are-shown).
+  Agent processes are never stopped there either, because no session
+  shutdown reaches the provider, so each one keeps an ACP session for every
+  Pi session it has served.
 - **Missed history is plain text.** When an agent has missed part of the
   conversation, that part goes in as a transcript, not as native records, so
   thinking, images, and full tool outputs are left out or cut, see

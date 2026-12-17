@@ -51,7 +51,7 @@ Each file in `src/` owns one concern:
 | `live-turn.ts` | One ACP turn that spans several Pi messages, and the translation of its updates into Pi events. |
 | `message-writer.ts` | Writes the Pi assistant message, its usage, and how the turn ends. |
 | `session-sync.ts` | What each ACP session has seen, the check for diverged history, pending queued messages, and prompt building. |
-| `transcript.ts` | Converts Pi messages to ACP prompt blocks and to history transcripts. |
+| `transcript.ts` | Converts Pi messages to ACP prompt blocks and to history transcripts, and reads the session's working directory from the system prompt. |
 | `mcp-server.ts` | Pi's MCP server, over HTTP and over a unix socket. |
 | `mcp-relay.mjs` | The stdio process an agent starts to reach the MCP server. |
 | `pi-tool-bridge.ts` | Turns the agent's MCP calls into Pi tool calls, with per-session access and permission checks. |

@@ -29,6 +29,9 @@
  *   that prompt never delivered goes with the next prompt Pi sends.
  * - Isolated requests (compaction and branch summaries, `cacheRetention:
  *   "none"`) run in a separate, throwaway agent process.
+ * - Workspace: each Pi session's agent sessions work in the directory
+ *   `session_start` named, or else the one Pi's system prompt names for it; a
+ *   request with neither is refused (see `requireWorkspace`).
  */
 
 import { createAssistantMessageEventStream, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
@@ -49,7 +52,7 @@ import type { PromptPart, SentBlock, SyncState } from "./session-sync.ts";
 import { createTurnStore } from "./live-turn.ts";
 import type { Continuation, LiveTurn } from "./live-turn.ts";
 import { createPiToolBridge } from "./pi-tool-bridge.ts";
-import { conversation, messageKey, tagged, transcriptOf, userBlocks } from "./transcript.ts";
+import { conversation, messageKey, sessionWorkspace, tagged, transcriptOf, userBlocks } from "./transcript.ts";
 import type { AcpContentBlock } from "./transcript.ts";
 
 export { piToolRef } from "./live-turn.ts";
@@ -78,8 +81,10 @@ export interface AcpProviderOptions {
 	/** Records of the persisted catalogue, listed from registration instead of after Pi's first model refresh. */
 	storedModels?: ReadonlyArray<unknown> | undefined;
 	/**
-	 * Refuse conversation turns and isolated requests (summaries) until `resetSession` names the workspace,
-	 * instead of starting the agent in the process directory. Model discovery still opens its session there.
+	 * Refuse each request until a workspace is known, instead of starting the agent in the process directory.
+	 * Until `resetSession` names one, the `cwd` section of the request's system prompt has to; a summary
+	 * carries a prompt of its own, without that section, so it is refused there. Model discovery still opens
+	 * its session in the process directory.
 	 * WHY: a host that shares one provider across its sessions (PI WEB) may never tell this instance a
 	 * session's workspace, and its process directory is not one (#8).
 	 */
@@ -268,6 +273,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		acp: AcpClient;
 		key: string;
 		conversationId: string;
+		workspace: string;
 		modelId: string | undefined;
 		model: Model<Api>;
 		streamOptions: StreamOptions | undefined;
@@ -275,12 +281,12 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		systemPrompt: string;
 		signal: AbortSignal;
 	}): Promise<{ sessionId: string; instance: SessionInstance | undefined; state: SyncState; info: AcpAgentInfo }> {
-		const { agent, acp, key, conversationId, modelId, model, streamOptions, messages, systemPrompt, signal } = request;
+		const { agent, acp, key, conversationId, workspace, modelId, model, streamOptions, messages, systemPrompt, signal } = request;
 		const server = await mcpServer(agent);
 		signal.throwIfAborted();
 		let promptInSession = false;
 		const setup = sessionSetup(agent, acp, server, key, systemPrompt, () => (promptInSession = true));
-		let sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId });
+		let sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId, cwd: workspace });
 		let known = sync.get(turnKey(agent.id, sessionId));
 		// WHY: the client keeps a used session whatever its key, so one opened while Pi's MCP server was
 		// down would never gain Pi's tools; a new session seeded from Pi's history does.
@@ -294,7 +300,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			sync.delete(turnKey(agent.id, sessionId));
 			acp.resetSession(cwd, conversationId);
 			promptInSession = false;
-			sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId });
+			sessionId = await acp.ensureSession({ signal, setup, conversation: conversationId, cwd: workspace });
 			known = undefined;
 		}
 		const state = known ?? newSyncState(promptInSession ? systemPrompt : "");
@@ -341,11 +347,13 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			writer.done("stop");
 			return;
 		}
-		// WHY: ahead of the isolated branch too: a summary opens its session in the same `cwd`, and an agent without
-		// `ownToolsOffMeta` keeps its built-in tools there (see `isolatedSetup`).
+		// WHY: read on every request, so a Pi session that moved to another directory is noticed.
+		const workspace = workspaceKnown ? cwd : sessionWorkspace(context.messages);
+		// WHY: ahead of the isolated branch too: a summary names no workspace, so its agent would be started in
+		// the host process's directory, where an agent without `ownToolsOffMeta` keeps its built-in tools.
 		// WARN: the text names no directory: Pi retries a failed summary whose error reads as transient (`timeout`,
-		// `500`, ...), and a process directory can contain such a word.
-		if (!workspaceKnown) {
+		// `500`, ...), and a directory can contain such a word.
+		if (workspace === undefined) {
 			writer.fail(
 				"error",
 				`${agent.name} was not started: Pi has not told the ACP provider which workspace this session uses, and it will not run the agent in the host process's directory. See https://github.com/R-Dson/pi-acp-provider/issues/8.`,
@@ -353,7 +361,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 			return;
 		}
 		if (streamOptions?.cacheRetention === "none") {
-			await runIsolated({ stream, writer, message, agent, modelId: target.modelId, model, context, streamOptions });
+			await runIsolated({ stream, writer, message, agent, modelId: target.modelId, model, context, streamOptions, workspace });
 			return;
 		}
 		const conversationId = streamOptions?.sessionId ?? "";
@@ -402,7 +410,7 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		const systemPrompt = getCurrentSystemPrompt(context.messages);
 		let opened: Awaited<ReturnType<typeof openSession>>;
 		try {
-			opened = await openSession({ agent, acp, key, conversationId, modelId: target.modelId, model, streamOptions, messages, systemPrompt, signal: setupSignal });
+			opened = await openSession({ agent, acp, key, conversationId, workspace, modelId: target.modelId, model, streamOptions, messages, systemPrompt, signal: setupSignal });
 			// WHY: the request can be superseded while this await resumes, after openSession's own check; it
 			// must then end before it prunes pending steers or starts the stream.
 			setupSignal.throwIfAborted();
@@ -617,10 +625,11 @@ export function createAcpProvider(options: AcpProviderOptions): AcpProviderHandl
 		model: Model<Api>;
 		context: TranscriptContext;
 		streamOptions: StreamOptions;
+		workspace: string;
 	}): Promise<void> {
-		const { stream, writer, message, agent, modelId, model, context, streamOptions } = request;
+		const { stream, writer, message, agent, modelId, model, context, streamOptions, workspace } = request;
 		const signal = streamOptions.signal;
-		const client = newClient(agent, cwd, { isolated: true });
+		const client = newClient(agent, workspace, { isolated: true });
 		try {
 			const sessionId = await client.ensureSession({ signal, setup: isolatedSetup(agent) });
 			await applySettings(client, agent, sessionId, modelId, model, streamOptions);

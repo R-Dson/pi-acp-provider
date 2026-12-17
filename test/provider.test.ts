@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import type { AssistantMessageEvent, AssistantMessageEventStream, Message, Model, Api } from "@earendil-works/pi-ai";
+import type { AssistantMessageEvent, AssistantMessageEventStream, Message, Model, Api, StreamOptions } from "@earendil-works/pi-ai";
 import type { AcpProviderHandle } from "../src/provider.ts";
 import { AGENT_PRESETS } from "../src/config.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
@@ -16,7 +16,7 @@ import { parseSessionUpdate } from "../src/acp.ts";
 import { createTurnStore } from "../src/live-turn.ts";
 import { PendingSteers } from "../src/session-sync.ts";
 import type { AcpClient, PromptResult } from "../src/acp-client.ts";
-import { collect, createProviderFactory, fakeAgent, firstModel, messageText, newGateDir, storedModel, until } from "./helpers.ts";
+import { collect, createProviderFactory, cwdSection, fakeAgent, firstModel, forcedSystemMessage, messageText, newGateDir, piSystemMessage, reportedCwd, storedModel, until, workspaceDir } from "./helpers.ts";
 
 const makeProvider = createProviderFactory(false);
 
@@ -1789,3 +1789,109 @@ void test("Pi's stored catalogue resets startup windows and drops agents it no l
 	assert.deepEqual(handle.provider.getModels().map((model) => [model.id, model.contextWindow]), expected);
 	assert.deepEqual(persisted()?.models.map((model) => [(model as Model<Api>).id, (model as Model<Api>).contextWindow]), expected);
 });
+
+/** A request of one user message under the system message `system`. */
+function requestWith(system: Message, text = "hello") {
+	const messages: Array<Message> = [system, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+	return normalizeContext({ messages });
+}
+
+/** A request whose system prompt names `cwd` as the working directory, as Pi's does. */
+const requestIn = (cwd: string, text = "hello") => requestWith(piSystemMessage({ cwd: cwdSection(cwd) }), text);
+
+/** The reply to one request; fails unless the request ends `done`. */
+async function replyOf(handle: AcpProviderHandle, context: ReturnType<typeof requestWith>, options: StreamOptions) {
+	const last = (await collect(handle.provider.streamSimple(firstModel(handle), context, options))).at(-1);
+	assert.ok(last?.type === "done", `the request ended ${last?.type}: ${last?.type === "error" ? last.error.errorMessage : ""}`);
+	return messageText(last.message);
+}
+
+/** The directory of the session a `SESSIONINFO` request ran in, as the fake agent reports it. */
+async function sessionCwd(handle: AcpProviderHandle, context: ReturnType<typeof requestWith>, options: StreamOptions) {
+	return reportedCwd(await replyOf(handle, context, options));
+}
+
+void test("a shared provider keeps each Pi session in its own workspace and ACP session across interleaved turns", async (t) => {
+	const handle = makeProvider([fakeAgent()], { requireWorkspace: true });
+	const b = workspaceDir(t);
+	const c = workspaceDir(t);
+	// What Pi sends for a session grows by one exchange per turn: its system message, then each reply.
+	const histories = new Map<string, Array<Message>>([
+		["b", [piSystemMessage({ cwd: cwdSection(b) })]],
+		["c", [piSystemMessage({ cwd: cwdSection(c) })]],
+	]);
+	const acpSessions = new Map<string, string>();
+	for (const [sessionId, workspace, text] of [
+		["b", b, "ECHO one"],
+		["c", c, "ECHO one"],
+		["b", b, "SESSIONINFO"],
+		["c", c, "SESSIONINFO"],
+		["b", b, "ECHO two"],
+		["c", c, "ECHO two"],
+	] as const) {
+		const messages = histories.get(sessionId);
+		assert.ok(messages);
+		messages.push({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+		const last = (await collect(handle.provider.streamSimple(firstModel(handle), normalizeContext({ messages }), { sessionId }))).at(-1);
+		assert.ok(last?.type === "done", `Pi session ${sessionId} ended ${last?.type}: ${last?.type === "error" ? last.error.errorMessage : ""}`);
+		const reply = messageText(last.message);
+		messages.push(last.message);
+		if (text.startsWith("ECHO")) {
+			const acpSession = /ECHO\[(sess-\d+)\]/.exec(reply)?.[1];
+			assert.ok(acpSession, reply);
+			assert.equal(acpSession, acpSessions.get(sessionId) ?? acpSession, `Pi session ${sessionId} keeps its ACP session`);
+			acpSessions.set(sessionId, acpSession);
+		} else {
+			assert.equal(reportedCwd(reply), workspace);
+		}
+	}
+	assert.notEqual(acpSessions.get("b"), acpSessions.get("c"), "each Pi session has its own ACP session");
+});
+
+void test("a workspace named by session_start wins over the system prompt", async (t) => {
+	const handle = makeProvider([fakeAgent()], { requireWorkspace: true });
+	const named = workspaceDir(t);
+	handle.resetSession(named);
+	assert.equal(await sessionCwd(handle, requestIn(workspaceDir(t), "SESSIONINFO"), { sessionId: "s" }), named);
+});
+
+void test("a Pi session that names another directory is served there", async (t) => {
+	const handle = makeProvider([fakeAgent()], { requireWorkspace: true });
+	const first = workspaceDir(t);
+	const second = workspaceDir(t);
+	assert.equal(await sessionCwd(handle, requestIn(first, "SESSIONINFO"), { sessionId: "s" }), first);
+	assert.equal(await sessionCwd(handle, requestIn(second, "SESSIONINFO"), { sessionId: "s" }), second);
+});
+
+void test("a shared provider refuses every summary, which carries no working directory", async (t) => {
+	const handle = makeProvider([fakeAgent()], { requireWorkspace: true });
+	const named = workspaceDir(t);
+	// A summary carries a system prompt of its own, and Pi passes no session id with it.
+	const summaryRequest = normalizeContext({
+		systemPrompt: "Summarize the conversation.",
+		messages: [{ role: "user", content: [{ type: "text", text: "SESSIONINFO" }], timestamp: Date.now() }],
+	});
+	assert.match(await replyOf(handle, requestIn(named, "ECHO hi"), { sessionId: "s" }), /ECHO\[sess-\d+\]/);
+	for (const sessionId of ["s", "0195f2c0-7f3a-7c3e-9a51-2d6f4b8e1c00"]) {
+		const last = (await collect(handle.provider.streamSimple(firstModel(handle), summaryRequest, { sessionId, cacheRetention: "none" }))).at(-1);
+		assert.ok(last?.type === "error", `the summary for ${sessionId} ended ${last?.type}`);
+		assert.match(last.error.errorMessage ?? "", /^Fake agent was not started: Pi has not told the ACP provider which workspace/);
+	}
+	// The refusals leave the Pi session usable.
+	assert.match(await replyOf(handle, requestIn(named, "ECHO again"), { sessionId: "s" }), /ECHO\[sess-\d+\]/);
+});
+
+for (const [label, request] of [
+	["no system prompt", userContext("hello")],
+	["a forced system prompt", requestWith(forcedSystemMessage)],
+	["a cwd look-alike in another section", requestWith(piSystemMessage({ notes: cwdSection(tmpdir()) }))],
+	["a relative directory", requestIn("relative/dir")],
+	["a missing directory", requestIn(join(tmpdir(), "pi-acp-no-such-directory"))],
+] as const) {
+	void test(`a shared provider refuses a request with ${label}`, async () => {
+		const handle = makeProvider([fakeAgent()], { requireWorkspace: true });
+		const last = (await collect(handle.provider.streamSimple(firstModel(handle), request, { sessionId: "s" }))).at(-1);
+		assert.ok(last?.type === "error");
+		assert.match(last.error.errorMessage ?? "", /^Fake agent was not started: Pi has not told the ACP provider which workspace/);
+	});
+}

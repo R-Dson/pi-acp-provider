@@ -119,9 +119,13 @@ commands.
 
 These are the ones you are most likely to run into:
 
-- Every turn fails in Pi Web. The provider refuses to start an agent until Pi
-  tells it which workspace the session uses, and Pi Web never does
-  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)).
+- Pi Web is limited. Pi Web never tells the provider which workspace a
+  session uses, so the provider takes it from the working directory in Pi's
+  system prompt. A request without it is refused: a turn under a forced
+  system prompt, which names none, and every summary
+  ([#8](https://github.com/R-Dson/pi-acp-provider/issues/8)). Tool calls
+  show as text, and a permission prompt is rejected unless
+  `autoApproveTools` is on.
 - When an agent has missed part of the conversation, it receives that part as
   plain text. Thinking, images, and full tool outputs are left out or cut.
 - Claude Code and Codex are not told when Pi's tools change. Run `/new` after
