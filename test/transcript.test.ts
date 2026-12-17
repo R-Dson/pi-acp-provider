@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { existsSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative } from "node:path";
 import type { Message, UserMessage } from "@earendil-works/pi-ai";
-import { messageKey, tagged, transcriptOf } from "../src/transcript.ts";
+import { messageKey, sessionWorkspace, tagged, transcriptOf } from "../src/transcript.ts";
+import { cwdSection, forcedSystemMessage, piSystemMessage, workspaceDir } from "./helpers.ts";
 
 const userAt = (text: string, timestamp: number): UserMessage => ({
 	role: "user",
@@ -72,4 +76,49 @@ void test("tagged neutralizes closing tags inside the body", () => {
 	const inner = block.text.slice("<conversation-history>\n".length, -"\n</conversation-history>".length);
 	assert.doesNotMatch(inner, /<\/conversation-history/);
 	assert.match(inner, /<\\\/conversation-history> and <\\\/conversation-history >/);
+});
+
+void test("sessionWorkspace is the directory Pi's system prompt names", (t) => {
+	const dir = workspaceDir(t);
+	assert.equal(sessionWorkspace([piSystemMessage({ cwd: cwdSection(dir) }), userAt("hello", 1)]), dir);
+});
+
+void test("sessionWorkspace follows a later section", (t) => {
+	const first = workspaceDir(t);
+	const second = workspaceDir(t);
+	const messages: Array<Message> = [
+		piSystemMessage({ cwd: cwdSection(first) }),
+		{ role: "system", content: "", sections: { cwd: cwdSection(second) }, timestamp: 2 },
+	];
+	assert.equal(sessionWorkspace(messages), second);
+});
+
+void test("sessionWorkspace ignores a cwd look-alike in another section", (t) => {
+	const dir = workspaceDir(t);
+	assert.equal(sessionWorkspace([piSystemMessage({ notes: cwdSection(dir) }), userAt("hello", 1)]), undefined);
+});
+
+void test("sessionWorkspace rejects a file, a relative path, a missing directory, and unframed text", (t) => {
+	const dir = workspaceDir(t);
+	const file = join(dir, "not-a-directory");
+	writeFileSync(file, "");
+	// Relative to the working directory the test runs in, this path exists; only the absolute check rules it out.
+	const relativeDirectory = relative(process.cwd(), tmpdir());
+	assert.ok(relativeDirectory && !isAbsolute(relativeDirectory) && existsSync(relativeDirectory), "the relative path must exist and be relative");
+	for (const section of [cwdSection(file), cwdSection(relativeDirectory), cwdSection(join(dir, "no-such-directory")), tmpdir()]) {
+		assert.equal(sessionWorkspace([piSystemMessage({ cwd: section }), userAt("hello", 1)]), undefined, section);
+	}
+});
+
+void test("sessionWorkspace is undefined without a usable system prompt", (t) => {
+	const dir = workspaceDir(t);
+	assert.equal(sessionWorkspace([]), undefined);
+	assert.equal(sessionWorkspace([userAt("hello", 1)]), undefined);
+	assert.equal(sessionWorkspace([forcedSystemMessage, userAt("hello", 1)]), undefined);
+	// A later system message removes the section with null.
+	const messages: Array<Message> = [
+		piSystemMessage({ cwd: cwdSection(dir) }),
+		{ role: "system", content: "", sections: { cwd: null }, timestamp: 2 },
+	];
+	assert.equal(sessionWorkspace(messages), undefined);
 });

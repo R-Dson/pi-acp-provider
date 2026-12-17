@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, Message, Model } from "@earendil-works/pi-ai";
 import { createAcpProvider } from "../src/provider.ts";
 import type { AcpProviderHandle, AcpProviderOptions } from "../src/provider.ts";
 import type { AcpAgentConfig } from "../src/config.ts";
@@ -17,6 +17,13 @@ export const sleep = (ms: number): Promise<void> => new Promise((resolve) => set
 /** A fresh directory for the fake agent's gate files, removed when `t` ends. */
 export function newGateDir(t: TestContext): string {
 	const dir = mkdtempSync(join(tmpdir(), "pi-acp-gate-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+/** A fresh directory to use as a workspace, removed when `t` ends. */
+export function workspaceDir(t: TestContext): string {
+	const dir = mkdtempSync(join(tmpdir(), "pi-acp-workspace-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	return dir;
 }
@@ -88,6 +95,24 @@ export async function collect(stream: AssistantMessageEventStream): Promise<Arra
 
 export function messageText(message: AssistantMessage): string {
 	return message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
+}
+
+/** Pi's `cwd` system prompt section, in the shape Pi renders it. */
+export function cwdSection(path: string): string {
+	return `<cwd>\n${path}\n</cwd>`;
+}
+
+/** A system message in the shape of Pi's structured prompt: sections by name and no `content`. */
+export function piSystemMessage(sections: Record<string, string | null>, timestamp = 0): Message {
+	return { role: "system", content: "", sections: { preamble: "You are pi.", ...sections }, timestamp };
+}
+
+/** A forced system prompt, as an extension or a system prompt option sets it: text only, with no sections. */
+export const forcedSystemMessage: Message = { role: "system", content: "You are a coding assistant.", timestamp: 0 };
+
+/** The directory the fake agent opened a session in, read from its reply to a `SESSIONINFO` prompt. */
+export function reportedCwd(reply: string): string | undefined {
+	return (JSON.parse(reply) as { cwd?: string }).cwd;
 }
 
 /** Resolves once `condition` holds, checking every 10 ms; fails once `ms` of wall-clock time have passed. */

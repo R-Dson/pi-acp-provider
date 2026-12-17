@@ -9,7 +9,7 @@ import { AcpClient, AcpRpcError } from "../src/acp-client.ts";
 import type { AcpClientOptions, ServerRequestHandler } from "../src/acp-client.ts";
 import { autoApprove, parsePermissionRequest, parseRpcMessage } from "../src/acp.ts";
 import type { AcpSessionUpdate } from "../src/acp.ts";
-import { fakePath, newGateDir, sleep, until } from "./helpers.ts";
+import { fakePath, newGateDir, reportedCwd, sleep, until } from "./helpers.ts";
 
 const clients: Array<AcpClient> = [];
 test.afterEach(() => {
@@ -469,4 +469,40 @@ void test("a parent SIGTERM kills every agent and still terminates the host", as
 		await new Promise((resolve) => setTimeout(resolve, 20));
 	}
 	assert.deepEqual(pids.filter(alive), [], "agent processes are gone");
+});
+
+/** Opens or reuses a conversation's session, and has the fake agent report the params its `session/new` got. */
+async function sessionOf(client: AcpClient, options: { conversation?: string; cwd?: string }) {
+	const sessionId = await client.ensureSession(options);
+	const updates: Array<AcpSessionUpdate> = [];
+	await client.prompt({ sessionId, payload: promptPayload(sessionId, "SESSIONINFO"), onUpdate: (update) => updates.push(update) });
+	const reply = updates.flatMap((update) => (update.type === "agent_message_chunk" ? [update.text] : [])).join("");
+	return { sessionId, cwd: reportedCwd(reply) };
+}
+
+void test("a session is opened in the directory ensureSession is given for its conversation", async () => {
+	const client = makeClient();
+	const other = tmpdir();
+	assert.notEqual(other, process.cwd());
+	const first = await sessionOf(client, { conversation: "b", cwd: other });
+	const second = await sessionOf(client, { conversation: "c", cwd: process.cwd() });
+	assert.equal(first.cwd, other);
+	assert.equal(second.cwd, process.cwd());
+	assert.notEqual(first.sessionId, second.sessionId);
+	// The same directory again keeps the session.
+	assert.equal((await sessionOf(client, { conversation: "b", cwd: other })).sessionId, first.sessionId);
+	// A session opened without a directory is in the client's own; naming that directory keeps it.
+	const plain = await sessionOf(client, { conversation: "d" });
+	assert.equal(plain.cwd, process.cwd());
+	assert.equal((await sessionOf(client, { conversation: "d", cwd: process.cwd() })).sessionId, plain.sessionId);
+});
+
+void test("a conversation that names another directory gets a new session there", async () => {
+	const client = makeClient();
+	const other = tmpdir();
+	assert.notEqual(other, process.cwd());
+	const first = await sessionOf(client, { conversation: "b", cwd: other });
+	const second = await sessionOf(client, { conversation: "b", cwd: process.cwd() });
+	assert.equal(second.cwd, process.cwd());
+	assert.notEqual(second.sessionId, first.sessionId);
 });
