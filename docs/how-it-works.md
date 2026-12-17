@@ -189,7 +189,9 @@ current tools over MCP, as a server named `pi`. Claude Code shows them as
 The agent reaches the server over stdio or HTTP, as set by `mcpTransport`.
 Every ACP agent supports stdio. There the agent starts a small relay process
 that connects to a socket in a private temp directory, or a named pipe on
-Windows. HTTP listens on 127.0.0.1 only.
+Windows. HTTP listens on 127.0.0.1 only. Neither listener keeps Pi's process
+alive, so a host that ends without a session shutdown, as Pi Web's session
+daemon does, still exits.
 
 ### How a call runs
 

@@ -299,7 +299,8 @@ export class PiMcpServer {
 
 	/**
 	 * Starts both transports once; later calls wait for the first. A failed start is retried by the next
-	 * call; a start that `dispose` interrupted rejects.
+	 * call; a start that `dispose` interrupted rejects. Once started, the transports do not keep this
+	 * process alive.
 	 */
 	start(): Promise<void> {
 		if (this.started) {
@@ -312,6 +313,10 @@ export class PiMcpServer {
 			}
 			const failed = results.find((result) => result.status === "rejected");
 			if (!failed) {
+				// WHY: a host that ends without a session shutdown, as Pi Web's daemon does, waits for its event
+				// loop to drain, and a transport that is still referenced would keep it alive for good.
+				this.http?.unref();
+				this.socketServer?.unref();
 				return;
 			}
 			// WHY: a transport that did come up would otherwise keep listening, unreachable, beside the retry's.
